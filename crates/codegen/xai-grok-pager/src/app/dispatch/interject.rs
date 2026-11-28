@@ -71,13 +71,22 @@ pub(super) fn dispatch_interject_on(
 
     agent.record_prompt_in_history(&text);
 
-    // Push a standard user prompt block locally for instant feedback
-    // Record its id so the broadcast echo (`x.ai/session/interjection`) is deduped instead of rendering a second copy on this pane
+    // Push a standard user prompt block locally for instant feedback ONLY when
+    // no earlier steering row is already queued ahead of us in `shared_queue`.
+    // When an earlier steer is still pending delivery, painting optimistically
+    // here would place this newer steer ABOVE the earlier one in scrollback;
+    // instead let Pi's `x.ai/session/interjection` render both in delivery order.
     let interjection_id = uuid::Uuid::new_v4().to_string();
-    agent.self_interjection_ids.insert(interjection_id.clone());
-    agent
-        .scrollback
-        .push_block(RenderBlock::interjection_prompt(&text));
+    let has_earlier_steer = agent
+        .shared_queue
+        .iter()
+        .any(|entry| entry.kind == "steer");
+    if !has_earlier_steer {
+        agent.self_interjection_ids.insert(interjection_id.clone());
+        agent
+            .scrollback
+            .push_block(RenderBlock::interjection_prompt(&text));
+    }
 
     // The composer is NOT touched here: the producer that consumed composer text (the InterjectPrompt registry arm) clears it at the call site
     // Every other producer (Send now, edit-interject, plan review comments) carries non-composer text and must keep the user's draft/stash

@@ -204,29 +204,45 @@ impl QueueMirror {
         &mut self,
         message_text: &str,
     ) -> Option<(String, String)> {
-        if let Some(index) = self.pending_interjections.iter().position(|entry| {
-            entry.execution_text == message_text || entry.display_text == message_text
-        }) {
+        let trimmed = message_text.trim();
+        let text_matches = |exec: &str, disp: &str| {
+            exec == message_text
+                || disp == message_text
+                || (!trimmed.is_empty() && (exec.trim() == trimmed || disp.trim() == trimmed))
+        };
+        if let Some(index) = self
+            .pending_interjections
+            .iter()
+            .position(|entry| text_matches(&entry.execution_text, &entry.display_text))
+        {
             let entry = self.pending_interjections.remove(index);
             return Some((entry.id, entry.display_text));
         }
         if let Some(index) = self.reserved.iter().position(|item| {
             item.lane == QueueLane::Steering
-                && (item.execution_text == message_text || item.display_text == message_text)
+                && text_matches(&item.execution_text, &item.display_text)
         }) {
             let item = self.reserved.remove(index);
             return Some((item.id, item.display_text));
         }
         if let Some(index) = self.pi_entries.iter().position(|entry| {
             entry.lane == QueueLane::Steering
-                && (entry.execution_text == message_text || entry.display_text == message_text)
+                && text_matches(&entry.execution_text, &entry.display_text)
         }) {
             let entry = self.pi_entries.remove(index);
             return Some((entry.id, entry.display_text));
         }
-        if !self.pending_interjections.is_empty() {
+        // Only fall back to positional claiming when there is a single unambiguous
+        // pending interjection (e.g. Pi expanded a slash/template prompt), and keep
+        // the actual delivered text rather than overwriting it with another row's.
+        if self.pending_interjections.len() == 1 {
             let entry = self.pending_interjections.remove(0);
-            return Some((entry.id, entry.display_text));
+            let display = if message_text.trim().is_empty() {
+                entry.display_text
+            } else {
+                message_text.to_string()
+            };
+            return Some((entry.id, display));
         }
         None
     }
@@ -324,11 +340,36 @@ impl QueueMirror {
                 continue;
             }
 
+            let trimmed = text.trim();
             let reserved_index = self
                 .reserved
                 .iter()
-                .position(|item| item.lane == *lane && item.execution_text == *text)
-                .or_else(|| self.reserved.iter().position(|item| item.lane == *lane));
+                .position(|item| {
+                    item.lane == *lane
+                        && (item.execution_text == *text
+                            || item.display_text == *text
+                            || (!trimmed.is_empty()
+                                && (item.execution_text.trim() == trimmed
+                                    || item.display_text.trim() == trimmed)))
+                })
+                .or_else(|| {
+                    // Only fall back to a lane-only match when there is a single
+                    // unambiguous reserved entry in this lane (e.g., Pi expanded
+                    // a slash/template prompt). When 2+ different messages are in
+                    // flight, never steal another message's reservation ID.
+                    let lane_reserved_count = self
+                        .reserved
+                        .iter()
+                        .filter(|item| item.lane == *lane)
+                        .count();
+                    let lane_desired_count =
+                        desired.iter().filter(|(_, l)| l == lane).count();
+                    if lane_reserved_count == 1 && lane_desired_count == 1 {
+                        self.reserved.iter().position(|item| item.lane == *lane)
+                    } else {
+                        None
+                    }
+                });
             if let Some(index) = reserved_index {
                 let reserved = self.reserved.remove(index);
                 next.push(QueueEntry {
