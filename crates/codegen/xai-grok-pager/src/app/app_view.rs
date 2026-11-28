@@ -7412,6 +7412,9 @@ impl AppView {
             {
                 let is_running = task.status == crate::app::agent::BgTaskStatus::Running;
                 needs_redraw |= viewer.tick_bg_task(&task.stdout, is_running);
+            } else if viewer.kind == crate::views::block_viewer::ViewerKind::PlainText {
+                // Standalone plain-text / image-path modals use sentinel EntryId(0)
+                // and are not backed by a live scrollback entry (mirrors render.rs).
             } else if let Some(entry) = agent.scrollback.get_by_id(viewer.entry_id) {
                 needs_redraw |= viewer.tick(entry);
             } else {
