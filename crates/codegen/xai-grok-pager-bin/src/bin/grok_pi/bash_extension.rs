@@ -53,6 +53,12 @@ pub(super) fn write_bash_extension() -> Result<BashExtension> {
                 include_str!("../../../../../../extensions/pi-grok-bash/prompts.ts"),
             ),
             (
+                "skills/eval-bridge/SKILL.md",
+                include_str!(
+                    "../../../../../../extensions/pi-grok-bash/skills/eval-bridge/SKILL.md"
+                ),
+            ),
+            (
                 "shared.ts",
                 include_str!("../../../../../../extensions/pi-grok-bash/shared.ts"),
             ),
@@ -138,6 +144,9 @@ mod tests {
             .expect("read eval tasks module");
         let prompts_source =
             std::fs::read_to_string(source_dir.join("prompts.ts")).expect("read prompts module");
+        let eval_skill_source =
+            std::fs::read_to_string(source_dir.join("skills/eval-bridge/SKILL.md"))
+                .expect("read Eval Bridge skill");
         let shared_source =
             std::fs::read_to_string(source_dir.join("shared.ts")).expect("read shared module");
         let tool_bridge_source = std::fs::read_to_string(source_dir.join("tool-bridge.ts"))
@@ -222,6 +231,10 @@ mod tests {
         assert!(prompts_source.contains("buildBashPrompts"));
         assert!(prompts_source.contains("buildEvalPrompts"));
         assert!(prompts_source.contains("automatically backgrounded"));
+        assert!(source.contains("EVAL_V2_SKILL_PATH"));
+        assert!(source.contains("resources_discover"));
+        assert!(eval_skill_source.contains("name: eval-bridge"));
+        assert!(eval_skill_source.contains("store(key, value)"));
         assert!(shared_source.contains("killChildProcess"));
         assert!(shared_source.contains("DEFAULT_MAX_WAIT_MINS"));
         assert!(tool_bridge_source.contains("getAllRegisteredTools"));
