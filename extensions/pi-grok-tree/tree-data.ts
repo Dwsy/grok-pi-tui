@@ -16,6 +16,12 @@ export interface SessionTreeEntry {
   summary: string;
   fullText: string;
   label?: string;
+  /** Tool names invoked in an assistant turn (empty/undefined for other entries). */
+  toolCalls?: string[];
+  /** True when an assistant entry contains only tool calls and no prose text. */
+  isToolOnly?: boolean;
+  /** True when a toolResult entry represents a failed tool call. */
+  isError?: boolean;
 }
 
 export interface FlattenedTreeNode {
@@ -26,23 +32,39 @@ export interface FlattenedTreeNode {
   isLeaf: boolean;
   /** True when this node forks into 2+ children or is itself a sibling of a fork. */
   isBranchPoint: boolean;
+  /** Number of direct child entries in the tree. */
+  childCount: number;
+  /** 1-based user turn number for `kind === "user"` entries. */
+  turnIndex?: number;
   searchText: string;
 }
 
-function extractTextFromContent(content: unknown): string {
-  if (typeof content === "string") return content.trim();
-  if (!Array.isArray(content)) return "";
-  const parts: string[] = [];
+function extractMessageParts(content: unknown): { prose: string; toolCalls: string[]; fullText: string } {
+  if (typeof content === "string") {
+    const trimmed = content.trim();
+    return { prose: trimmed, toolCalls: [], fullText: trimmed };
+  }
+  if (!Array.isArray(content)) return { prose: "", toolCalls: [], fullText: "" };
+  const proseParts: string[] = [];
+  const toolCalls: string[] = [];
+  const allParts: string[] = [];
   for (const block of content) {
     if (!block || typeof block !== "object") continue;
     const rec = block as { type?: string; text?: string; name?: string };
     if (rec.type === "text" && typeof rec.text === "string" && rec.text.trim()) {
-      parts.push(rec.text.trim());
+      const t = rec.text.trim();
+      proseParts.push(t);
+      allParts.push(t);
     } else if (rec.type === "toolCall" && rec.name) {
-      parts.push(`[tool: ${rec.name}]`);
+      toolCalls.push(rec.name);
+      allParts.push(`[tool: ${rec.name}]`);
     }
   }
-  return parts.join("\n").trim();
+  return {
+    prose: proseParts.join("\n").trim(),
+    toolCalls,
+    fullText: allParts.join("\n").trim(),
+  };
 }
 
 function formatTimeShort(ts?: string): string {
@@ -119,10 +141,11 @@ export function parseSessionTreeJsonl(
     const timestamp = formatTimeShort(typeof obj.timestamp === "string" ? obj.timestamp : "");
 
     if (type === "message" && obj.message && typeof obj.message === "object") {
-      const msg = obj.message as { role?: string; content?: unknown; toolName?: string };
+      const msg = obj.message as { role?: string; content?: unknown; toolName?: string; isError?: boolean };
       const role = String(msg.role ?? "");
-      const fullText = extractTextFromContent(msg.content);
-      const firstLine = fullText.replace(/\s+/g, " ").trim();
+      const parts = extractMessageParts(msg.content);
+      const fullText = parts.fullText;
+      const firstLine = (parts.prose || fullText).replace(/\s+/g, " ").trim();
 
       if (role === "user") {
         entries.push({
@@ -135,14 +158,23 @@ export function parseSessionTreeJsonl(
           fullText: fullText || "(empty user message)",
         });
       } else if (role === "assistant") {
+        const isToolOnly = !parts.prose && parts.toolCalls.length > 0;
+        const toolList = parts.toolCalls.length > 0 ? parts.toolCalls : undefined;
+        const summary = parts.prose
+          ? parts.prose.replace(/\s+/g, " ").trim()
+          : isToolOnly
+            ? parts.toolCalls.join(" · ")
+            : "(assistant turn)";
         entries.push({
           id,
           parentId,
           kind: "assistant",
           roleLabel: "Agent",
           timestamp,
-          summary: firstLine || "(assistant turn)",
+          summary,
           fullText: fullText || "(assistant turn)",
+          toolCalls: toolList,
+          isToolOnly,
         });
       } else if (role === "toolResult" || role === "tool") {
         const toolName = msg.toolName || "tool";
@@ -152,8 +184,9 @@ export function parseSessionTreeJsonl(
           kind: "tool",
           roleLabel: toolName,
           timestamp,
-          summary: firstLine ? `[${toolName}] ${firstLine}` : `[${toolName}] result`,
+          summary: firstLine || "result",
           fullText: fullText || `[${toolName}] result`,
+          isError: msg.isError === true,
         });
       } else {
         entries.push({
@@ -229,6 +262,7 @@ export function buildFlattenedSessionTree(
   }
 
   const out: FlattenedTreeNode[] = [];
+  let userTurnCounter = 0;
   const visit = (parentId: string | null, depth: number, ancestorGuides: string[]) => {
     const kids = children.get(parentId) ?? [];
     const isFork = parentId !== null && kids.length > 1;
@@ -244,6 +278,7 @@ export function buildFlattenedSessionTree(
       const isOnActivePath = activePath.has(entry.id);
       const isLeaf = entry.id === leafId;
       const isBranchPoint = isFork || entryKids.length > 1;
+      const turnIndex = entry.kind === "user" ? ++userTurnCounter : undefined;
       out.push({
         entry,
         depth,
@@ -251,6 +286,8 @@ export function buildFlattenedSessionTree(
         isOnActivePath,
         isLeaf,
         isBranchPoint,
+        childCount: entryKids.length,
+        turnIndex,
         searchText: `${entry.id} ${entry.roleLabel} ${entry.label ?? ""} ${entry.summary} ${entry.fullText}`.toLowerCase(),
       });
       const nextDepth = isFork ? depth + 1 : depth;

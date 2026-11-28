@@ -84,7 +84,7 @@ class SessionTreeComponent implements Component {
   private readonly previewLinesCache = new Map<string, string[]>();
   private previewTargetId: string | undefined;
   private readonly renderCoalescer: RenderCoalescer;
-  private readonly dividerDrag = new DividerDragController(0.45);
+  private readonly dividerDrag = new DividerDragController(0.5);
 
   private lastTotalWidth = 100;
   private lastBodyHeight = 14;
@@ -189,34 +189,73 @@ class SessionTreeComponent implements Component {
 
     for (let i = this.list.scroll; i < end; i++) {
       const node = this.filtered[i]!;
+      const e = node.entry;
       const selected = i === this.list.selected;
-      const pointer = selected ? th.fg("accent", "▸") : " ";
-      const dot = node.isLeaf
+      const pointer = selected ? styleBold(th, th.fg("accent", "▸")) : " ";
+      const rail = node.isLeaf
         ? th.fg("warning", "★")
         : node.isOnActivePath
-          ? th.fg("success", "●")
-          : th.fg("dim", "○");
-      const roleColor =
-        node.entry.kind === "user"
-          ? "accent"
-          : node.entry.kind === "assistant"
-            ? "success"
-            : node.entry.kind === "branch"
-              ? "warning"
-              : "muted";
-      const labelTag = node.entry.label ? `${th.fg("warning", `[${node.entry.label}]`)} ` : "";
+          ? th.fg(e.kind === "user" ? "accent" : "dim", "┃")
+          : th.fg("borderMuted", "┆");
+      const branchGuide = node.prefix ? th.fg("dim", node.prefix) : "";
+      const forkTag = node.childCount > 1 ? `${th.fg("warning", `⎇${node.childCount}`)} ` : "";
+      const labelTag = e.label ? `${th.fg("warning", `[${e.label}]`)} ` : "";
       const timeTag =
-        this.showTimestamps && node.entry.timestamp
-          ? `${th.fg("dim", node.entry.timestamp)} `
-          : "";
-      const text = `${node.entry.roleLabel}: ${node.entry.summary}`;
-      const highlighted = selected
-        ? styleBold(th, th.fg(roleColor, text))
-        : th.fg(roleColor, highlightTerms(text, this.query, highlightMatch));
-      const row = `${pointer}${dot} ${th.fg("dim", node.prefix)}${timeTag}${labelTag}${highlighted}`;
-      lines.push(pad(row));
+        this.showTimestamps && e.timestamp ? `${th.fg("dim", e.timestamp)} ` : "";
+
+      let body = "";
+      if (e.kind === "user") {
+        const turnTag = node.turnIndex ? th.fg("dim", `#${node.turnIndex} `) : "";
+        const badge = styleBold(th, th.fg("accent", "◆ You"));
+        const msg = highlightTerms(e.summary, this.query, highlightMatch);
+        body = `${badge} ${turnTag}${selected ? styleBold(th, th.fg("text", msg)) : th.fg("text", msg)}`;
+      } else if (e.kind === "assistant" && e.isToolOnly) {
+        const toolNames = highlightTerms(e.summary, this.query, highlightMatch);
+        const badge = th.fg("dim", "  ↳");
+        body = `${badge} ${selected ? styleBold(th, th.fg("muted", toolNames)) : th.fg("dim", toolNames)}`;
+      } else if (e.kind === "assistant") {
+        const badge = styleBold(th, th.fg("success", "◇ Agent"));
+        const msg = highlightTerms(e.summary, this.query, highlightMatch);
+        const toolCount =
+          e.toolCalls && e.toolCalls.length > 0
+            ? ` ${th.fg("dim", `· ${e.toolCalls.length} tool${e.toolCalls.length > 1 ? "s" : ""}`)}`
+            : "";
+        body = `${badge} ${selected ? styleBold(th, th.fg("text", msg)) : th.fg("text", msg)}${toolCount}`;
+      } else if (e.kind === "tool") {
+        const icon = e.isError ? th.fg("error", "✗") : th.fg("dim", "·");
+        const toolBadge = th.fg(e.isError ? "error" : "muted", e.roleLabel);
+        const snippet = highlightTerms(e.summary, this.query, highlightMatch);
+        body = `  ${icon} ${toolBadge} ${selected ? th.fg("text", snippet) : th.fg("dim", snippet)}`;
+      } else if (e.kind === "branch") {
+        const icon = e.roleLabel === "Compact" ? "⟳" : "⎇";
+        const badge = styleBold(th, th.fg("warning", `${icon} ${e.roleLabel}`));
+        const msg = highlightTerms(e.summary, this.query, highlightMatch);
+        body = `${badge} ${th.fg("muted", msg)}`;
+      } else {
+        const msg = highlightTerms(`${e.roleLabel}: ${e.summary}`, this.query, highlightMatch);
+        body = `  ${th.fg("dim", msg)}`;
+      }
+
+      const row = `${pointer}${rail} ${branchGuide}${timeTag}${forkTag}${labelTag}${body}`;
+      const fitted = pad(row);
+      lines.push(selected ? th.bg("selectedBg", fitted) : fitted);
     }
     return lines;
+  }
+
+  private stylePreviewLine(raw: string, isError?: boolean): string {
+    const th = this.theme;
+    const trimmed = raw.trimStart();
+    if (isError) return th.fg("error", raw);
+    if (trimmed.startsWith("#")) return styleBold(th, th.fg("accent", raw));
+    if (trimmed.startsWith("```")) return th.fg("dim", raw);
+    if (trimmed.startsWith("[tool:") && trimmed.endsWith("]")) {
+      return th.fg("muted", raw);
+    }
+    if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+      return th.fg("text", raw);
+    }
+    return th.fg("text", raw);
   }
 
   private buildPreviewParts(
@@ -232,29 +271,81 @@ class SessionTreeComponent implements Component {
       };
     }
 
+    const e = node.entry;
+    const roleIcon =
+      e.kind === "user"
+        ? "◆"
+        : e.kind === "assistant"
+          ? "◇"
+          : e.kind === "tool"
+            ? e.isError
+              ? "✗"
+              : "⚙"
+            : e.kind === "branch"
+              ? "⎇"
+              : "•";
+    const roleColor =
+      e.kind === "user"
+        ? "accent"
+        : e.kind === "assistant"
+          ? "success"
+          : e.kind === "tool" && e.isError
+            ? "error"
+            : e.kind === "branch"
+              ? "warning"
+              : "muted";
     const status = node.isLeaf
       ? th.fg("warning", "★ Current Leaf")
       : node.isOnActivePath
-        ? th.fg("success", "● Active Branch")
-        : th.fg("dim", "○ Alternate Branch");
-    const header = [
-      pad(`  ${styleBold(th, th.fg("accent", node.entry.roleLabel))}  ${status}  ${th.fg("dim", node.entry.timestamp)}`),
-      pad(`  ${th.fg("muted", "ID:")} ${th.fg("text", node.entry.id)}${node.entry.label ? `   ${th.fg("muted", "Label:")} ${th.fg("warning", node.entry.label)}` : ""}`),
-      pad(th.fg("borderMuted", `  ${"─".repeat(Math.max(8, rightWidth - 4))}`)),
-    ];
+        ? th.fg("success", "┃ Active Branch")
+        : th.fg("dim", "┆ Alternate Branch");
+    const forkMeta =
+      node.childCount > 1 ? `  ${th.fg("warning", `⎇ ${node.childCount} branches`)}` : "";
 
-    const cacheKey = `${node.entry.id}:${rightWidth}`;
+    const cacheKey = `${e.id}:${rightWidth}`;
     let body = this.previewLinesCache.get(cacheKey);
     if (!body) {
       const bodyW = Math.max(12, rightWidth - 4);
       body = [];
-      for (const rawLine of node.entry.fullText.split(/\r?\n/)) {
+      for (const rawLine of e.fullText.split(/\r?\n/)) {
         for (const seg of wrapTextToWidth(rawLine, bodyW)) {
-          body.push(pad(`  ${seg}`));
+          body.push(pad(`  ${this.stylePreviewLine(seg, e.isError)}`));
         }
       }
       this.previewLinesCache.set(cacheKey, body);
     }
+
+    const metaParts: string[] = [
+      `${th.fg("dim", "ID")} ${th.fg("text", e.id.slice(0, 8))}`,
+    ];
+    if (e.parentId) {
+      metaParts.push(`${th.fg("dim", "Parent")} ${th.fg("muted", e.parentId.slice(0, 8))}`);
+    }
+    if (node.turnIndex) {
+      metaParts.push(`${th.fg("dim", "Turn")} ${th.fg("accent", `#${node.turnIndex}`)}`);
+    } else if (node.depth > 0) {
+      metaParts.push(`${th.fg("dim", "Depth")} ${th.fg("muted", String(node.depth))}`);
+    }
+    metaParts.push(`${th.fg("dim", `${body.length} line${body.length === 1 ? "" : "s"}`)}`);
+    if (e.label) {
+      metaParts.push(`${th.fg("warning", `[${e.label}]`)}`);
+    }
+
+    const header: string[] = [
+      pad(
+        `  ${styleBold(th, th.fg(roleColor, `${roleIcon} ${e.roleLabel}`))}  ${status}${forkMeta}${e.timestamp ? `  ${th.fg("dim", e.timestamp)}` : ""}`,
+      ),
+      pad(`  ${metaParts.join(th.fg("borderMuted", " · "))}`),
+    ];
+    if (e.toolCalls && e.toolCalls.length > 0) {
+      header.push(
+        pad(
+          `  ${th.fg("dim", "Tools")} ${th.fg("muted", e.toolCalls.join(" · "))}`,
+        ),
+      );
+    }
+    header.push(pad(th.fg("borderMuted", `  ${"─".repeat(Math.max(8, rightWidth - 4))}`)));
+
     return { header, body };
   }
 
