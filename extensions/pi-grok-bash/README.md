@@ -69,6 +69,7 @@ Eval v1 is deliberately compatibility-oriented. Eval v2 is the production bridge
 
 - `index.ts` — extension registration, tool schemas, v1/v2 feature gates, host-call dispatch, Bash/Eval task registry, session shutdown. Prompt prose is intentionally not stored inline here.
 - `prompts.ts` — centralized Eval/Bash prompt bundles (`description`, `promptSnippet`, `promptGuidelines`, and Eval code-parameter description), with explicit v1/v2 builders rather than nested registration-time ternaries.
+- `skills/eval-bridge/SKILL.md` — the Eval Bridge v2 usage contract, shipped through `resources_discover` as a bundled skill so Pi keeps the cell-level detail out of the always-on tool prompt.
 - `eval.ts` — Eval workers, `PersistentEvalKernel`, v2 worker protocol, per-cell scope reset, `store/load`, output capture, timeout/abort handling, `HostCallGate`.
 - `tool-bridge.ts` — observes Pi's registered/active tools, captures metadata and wrapped extension tools, and invokes active tools from Eval v2.
 - `eval-tasks.ts` — isolated background Eval v2 tasks and task snapshots/output files.
@@ -85,7 +86,7 @@ Eval v1 is deliberately compatibility-oriented. Eval v2 is the production bridge
 
 Model-facing prose is centralized in `prompts.ts` instead of being interleaved with execution code in `index.ts`.
 
-`buildEvalPrompts(evalVersion, completionAvailable)` returns one Eval prompt bundle containing the tool description, code-parameter description, snippet, and guidelines. v1 is a stable compatibility bundle; v2 is assembled explicitly and conditionally appends only the completion-related text when the host actually exposes `pi.complete`.
+`buildEvalPrompts(evalVersion, completionAvailable)` returns one Eval prompt bundle containing the tool description, code-parameter description, snippet, and guidelines. v1 is a stable compatibility bundle; v2 is assembled explicitly and conditionally appends only the completion-related text when the host actually exposes `pi.complete`. The v2 contract itself (host calls, `store/load`, `parallel`/`pipeline`, `agent`, `completion`, background tasks, `display`) lives in `skills/eval-bridge/SKILL.md`, so the always-on v2 bundle only routes the model to that skill; the eval-v2-only MCP facade inlines the same skill body because external MCP clients cannot discover Pi skills.
 
 `buildBashPrompts(evalVersion, nativeDescription, nativeGuidelines)` composes Pi's native Bash prompt metadata with this extension's Eval/Bash routing guidance and `task_name` requirement. The v1/v2 language is selected inside the builder with ordinary control flow, so `registerTool()` does not contain long conditional strings.
 
