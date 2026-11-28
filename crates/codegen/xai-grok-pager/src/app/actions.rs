@@ -261,6 +261,11 @@ pub enum Action {
     /// The suggestion text is server/model-controlled, so it must bypass slash-command and exit-alias resolution.
     /// A `/always-approve` or `/quit` chip must never execute as a command.
     SubmitFollowUp(String),
+    /// Explicitly queue a mid-turn follow-up (`Alt+Enter` while streaming).
+    /// Always routes to the server-authoritative follow-up lane (`_meta.followUp = true`)
+    /// when eligible so it never pollutes the local `pending_prompts` queue or blocks
+    /// subsequent steering messages.
+    QueueFollowUp(String),
     /// Execute a slash command without consuming the prompt textarea.
     /// Used by modal-driven slash dispatchers (command palette, ArgPicker) where the user's draft text in the prompt should survive the command.
     /// Behaves identically to `SendPrompt` (same registry resolution, same effect outputs) but skips the `prompt.set_text("")` calls.
@@ -1884,6 +1889,15 @@ pub enum Effect {
         /// Recognized slash-token byte ranges into `text`.
         /// Stamped into the content block `_meta` (`skillTokenRanges`) when non-empty so replay restyles the echo like the composer did.
         /// Contract: the offsets index the block's `text` displayed verbatim, never combined with a `displayText` override.
+        skill_token_ranges: Vec<std::ops::Range<usize>>,
+    },
+    /// Send a prompt explicitly marked as a follow-up (`_meta.followUp = true`),
+    /// even when `follow_up_behavior = "steer"`.
+    SendFollowUpPrompt {
+        agent_id: AgentId,
+        session_id: acp::SessionId,
+        text: String,
+        prompt_id: String,
         skill_token_ranges: Vec<std::ops::Range<usize>>,
     },
     /// Send a prompt to an already-existing persistent subagent session.

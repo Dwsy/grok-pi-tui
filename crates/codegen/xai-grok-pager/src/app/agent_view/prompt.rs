@@ -546,25 +546,7 @@ impl AgentView {
             }
             if let Some(text) = self.prompt.try_send() {
                 if crate::appearance::cache::load_follow_up_steer() {
-                    let images = self.prompt.drain_images();
-                    let queue_id = self.session.next_queue_id;
-                    self.session.next_queue_id += 1;
-                    self.session.pending_prompts.push_back(
-                        crate::app::agent::QueuedPrompt {
-                            images,
-                            ..crate::app::agent::QueuedPrompt::plain(
-                                queue_id,
-                                &text,
-                                crate::app::agent::QueueEntryKind::Prompt,
-                            )
-                        },
-                    );
-                    self.prompt.set_text("");
-                    self.note_draft_consumed();
-                    self.record_prompt_in_history(&text);
-                    self.sync_queue_pane();
-                    self.show_toast("Queued follow-up");
-                    return InputOutcome::Changed;
+                    return InputOutcome::Action(Action::QueueFollowUp(text));
                 }
                 return InputOutcome::Action(Action::SendPrompt(text));
             }

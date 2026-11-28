@@ -116,6 +116,7 @@ pub(crate) fn execute(
 ) -> (bool, EffectMeta) {
     let mut meta = EffectMeta::default();
     let effect_is_send_now = matches!(effect, Effect::SendPromptNow { .. });
+    let effect_is_force_follow_up = matches!(effect, Effect::SendFollowUpPrompt { .. });
     match effect {
         Effect::RemoteTuiInput { id, data } => {
             enqueue_remote_tui(acp_tx, "pi/ui/remote_tui/input", serde_json::json!({ "id": id, "data": data }));
@@ -1861,7 +1862,15 @@ pub(crate) fn execute(
             text,
             prompt_id,
             skill_token_ranges,
+        }
+        | Effect::SendFollowUpPrompt {
+            agent_id,
+            session_id,
+            text,
+            prompt_id,
+            skill_token_ranges,
         } => {
+            let force_follow_up = effect_is_force_follow_up;
             let tx = acp_tx.clone();
             let screen_mode = session_flags.screen_mode_label;
             let is_api_key_auth = session_flags.is_api_key_auth;
@@ -1872,7 +1881,7 @@ pub(crate) fn execute(
                         Some(&session_id.0),
                         Some(
                             serde_json::json!({
-                        "kind": "text",
+                        "kind": if force_follow_up { "follow_up" } else { "text" },
                         "len": text.len(),
                         "prompt_id": prompt_id,
                     }),
@@ -1881,7 +1890,11 @@ pub(crate) fn execute(
                     let send_start = std::time::Instant::now();
                     let prompt = vec![plain_prompt_content_block(text, &skill_token_ranges)];
                     let mut meta = prompt_request_meta(&prompt_id, screen_mode);
-                    if crate::appearance::cache::load_follow_up_steer()
+                    if force_follow_up {
+                        if let Some(map) = meta.as_object_mut() {
+                            map.insert("followUp".into(), serde_json::Value::Bool(true));
+                        }
+                    } else if crate::appearance::cache::load_follow_up_steer()
                         && let Some(map) = meta.as_object_mut()
                     {
                         map.insert("followUp".into(), serde_json::Value::Bool(false));
