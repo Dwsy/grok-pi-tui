@@ -268,9 +268,31 @@ try {
     assert.match(v2.evalTool.description, /isolated lexical scope per cell/);
     assert.match(v2.evalTool.promptSnippet, /explicit store\/load persistence/);
     assert.doesNotMatch(v2.evalTool.promptSnippet, /reuse prior cells/);
-    assert.match(v2.evalTool.promptGuidelines.join("\n"), /completion\(prompt, options\) is a one-shot model call/);
-    assert.match(v2.evalTool.promptGuidelines.join("\n"), /fresh lexical scope/);
-    console.log("PASS 2a Eval prompt bundles preserve v1 persistence and v2 isolated/store-load semantics");
+    assert.match(v2.evalTool.promptGuidelines.join("\n"), /Read the `eval-bridge` skill/);
+    assert.match(v2.evalTool.promptGuidelines.join("\n"), /intermediate values stay in the kernel/);
+    assert.doesNotMatch(v2.evalTool.promptGuidelines.join("\n"), /completion\(prompt, options\)/);
+    assert.doesNotMatch(v2.evalTool.description, /tools\.list\(\)/);
+    const discovered = await v2.emit("resources_discover", {});
+    const evalSkillPath = discovered.find((entry) => entry?.skillPaths)?.skillPaths[0];
+    assert.ok(
+      evalSkillPath?.endsWith("/skills/eval-bridge/SKILL.md"),
+      `resources_discover must expose the eval-bridge skill, got ${evalSkillPath}`,
+    );
+    const skill = await readFile(join(repoRoot, "extensions/pi-grok-bash/skills/eval-bridge/SKILL.md"), "utf8");
+    for (const phrase of [
+      "name: eval-bridge",
+      "## When not to use eval",
+      "re-entry",
+      "store(key, value)",
+      "parallel([",
+      "pipeline(items",
+      "agent(prompt, options)",
+      "completion(prompt, options)",
+      "is_background: true",
+    ]) {
+      assert.ok(skill.includes(phrase), `eval skill must document ${phrase}`);
+    }
+    console.log("PASS 2a Eval v2 prompt bundle routes to the bundled eval-bridge skill");
     await assert.rejects(
       v2.run({ language: "py", code: "1 + 1", timeout: 1 }),
       /does not support language "py"/,

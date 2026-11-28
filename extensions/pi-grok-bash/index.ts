@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { StringEnum, Type } from "@earendil-works/pi-ai";
 import {
@@ -60,6 +61,14 @@ import { ensureMcpevalDaemon, registerEvalPi, type EvalMcpToolResult, type Mcpev
 export { EvalSessionToolBridge } from "./tool-bridge.ts";
 
 const EVAL_V2_PARALLEL_HOST_CALL_LIMIT = 4;
+// The Eval Bridge v2 usage contract ships as a bundled skill: Pi admits only its
+// name and description up front and loads the body when the model reads it.
+const EVAL_V2_SKILL_PATH = path.join(
+	path.dirname(fileURLToPath(import.meta.url)),
+	"skills",
+	"eval-bridge",
+	"SKILL.md",
+);
 const EVAL_V2_DISCOVERY_GLOBALS =
 	/\b(tools|ALL_TOOLS|searchTools|search_tools|describeNamespace|describe_namespace|describeTool|describe_tool|list_mcp_resources|list_mcp_resource_templates|read_mcp_resource)\b/;
 
@@ -193,6 +202,9 @@ export default async function (pi: ExtensionAPI) {
 			evalV2ToolsOverride = names;
 			evalToolBridge?.setAllowedTools(names);
 		});
+	}
+	if (evalVersion === "v2") {
+		pi.on("resources_discover", () => ({ skillPaths: [EVAL_V2_SKILL_PATH] }));
 	}
 	const evalToolBridge = evalVersion === "v2" ? new EvalSessionToolBridge(pi) : undefined;
 	let evalSkills: EvalSkillMetadata[] = [];
@@ -552,10 +564,13 @@ export default async function (pi: ExtensionAPI) {
 				await evalV2ToolsOverrideLoad;
 				if (generation !== evalMcpGeneration) return;
 				await ensureMcpevalDaemon();
+				// External MCP clients cannot discover Pi skills, so the bundled
+				// contract rides along in get_desc instead of dangling as a pointer.
+				const evalSkillText = await readFile(EVAL_V2_SKILL_PATH, "utf8");
 				const started = await registerEvalPi({
 					context: ctx,
 					languages: evalV2Languages,
-					description: evalPrompts.description,
+					description: `${evalPrompts.description}\n\n${evalSkillText}`,
 					guidelines: evalPrompts.promptGuidelines,
 					catalog: () => evalToolBridge?.catalog() ?? [],
 					skills: () => evalSkills,
