@@ -1183,8 +1183,8 @@ pub(crate) async fn run(
         tokio::sync::oneshot::Receiver<Option<xai_grok_update::auto_update::UpdateAvailable>>,
     >,
     mut writer_event_rx: tokio::sync::mpsc::UnboundedReceiver<WriterEvent>,
-    /// Explicit `--session-dir` from the host CLI, repeated in the OSC 7577 resume command. `None` uses Pi's
-    /// default storage root.
+    // Explicit `--session-dir` from the host CLI, repeated in the OSC 7577 resume command. `None` uses Pi's
+    // default storage root.
     resume_session_dir: Option<String>,
 ) -> anyhow::Result<RunResult> {
     crate::unified_log::init(connection.tx.clone());
