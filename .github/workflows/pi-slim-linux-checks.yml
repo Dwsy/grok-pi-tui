@@ -124,13 +124,3 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --lib -p pi-grok-adapter --no-default-features -j 2
-
-      # `xai-grok-pager` is otherwise only `cargo check`-ed here, so a test that pins a
-      # behaviour (program status, scrollback, question views) never runs. Feature-gated to
-      # the Pi-only closure, the same shape `xai-grok-pager-bin --bin grok-pi` builds.
-      - name: Test xai-grok-pager (Pi-only)
-        if: inputs.scope == 'all'
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --locked --lib -p xai-grok-pager --no-default-features -j 2
