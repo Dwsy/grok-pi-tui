@@ -7612,7 +7612,7 @@ impl AppView {
     /// Stores any resulting escape sequences in `pending_notification_escapes`.
     /// Also clears the permission notification flag when no permissions remain queued, so the next batch fires a fresh bell/popup.
     pub fn update_notifications(&mut self) {
-        let (session_name, model, activity, has_perms, turn_elapsed, is_busy) =
+        let (session_name, model, activity, blocked_kind, turn_elapsed, is_busy) =
             if let ActiveView::Agent(id) = self.active_view
                 && let Some(agent) = self.agents.get(&id)
             {
@@ -7628,11 +7628,12 @@ impl AppView {
                     agent.resolve_turn_activity()
                 };
                 let has_perms = !agent.permission_queue.is_empty();
+                let blocked_kind = agent.blocked_kind(has_perms);
                 let elapsed = if parked { None } else { agent.turn_elapsed() };
                 let is_busy = agent.session.state.is_busy() && !parked;
-                (name, model, activity, has_perms, elapsed, is_busy)
+                (name, model, activity, blocked_kind, elapsed, is_busy)
             } else {
-                (None, None, None, false, None, false)
+                (None, None, None, None, None, false)
             };
         let any_agent_has_perms = self.agents.values().any(|a| !a.permission_queue.is_empty());
         if !any_agent_has_perms {
@@ -7643,7 +7644,7 @@ impl AppView {
             session_name,
             model: model.as_deref(),
             activity: activity.as_ref(),
-            has_pending_permissions: has_perms,
+            blocked_kind,
             cwd: Some(&cwd_str),
             turn_elapsed,
             is_busy,

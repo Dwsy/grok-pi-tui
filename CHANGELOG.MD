@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Program status reports `blocked:kind=question`, not only `permission`** — `BlockedKind` had a single `Permission` variant, so every dialog the user must answer was reported to the terminal as `working`. Pi's `question` kind covers the same surface, and grok-pi routes every `ctx.ui.select/confirm/input`, `ask_user_question`, MCP elicitation, and `exit_plan_mode` review through the native QuestionView with an empty permission queue, so the gap hid the most frequent blockers. `TitleState::has_pending_permissions: bool` became `blocked_kind: Option<BlockedKind>`, letting one field answer both "is it blocked" and "on what", and the new `AgentView::blocked_kind()` derives it from the permission queue plus the three question-owned overlays. Pi's `auth` kind is deliberately not added: it is emitted by interactive mode's `/login` block only, which the RPC-driven grok-pi has no surface for.
+
+### Fixed
+
+- **The web config page offered install telemetry that Pi no longer has** — Pi 1.7.0 removed `enableInstallTelemetry` and `PI_TELEMETRY` outright, and `showCacheMissNotices` was split into `notices.{cacheMisses,cacheWarming,compactionCosts,reasoningDrops}` back in 1.6.1. `ui-config.json` still rendered `enableInstallTelemetry` in its quick toggles, so the switch wrote a key that Pi silently dropped. Removed it and its two `i18n.json` strings; every remaining key now resolves in both languages.
+
 ## [0.1.15-beta.5] - 2026-11-27
 
 ### Fixed

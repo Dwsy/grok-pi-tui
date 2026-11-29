@@ -27,12 +27,14 @@ const CLEAR_ESCAPE: &str = "\x1b]7501;state=clear\x1b\\";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockedKind {
     Permission,
+    Question,
 }
 
 impl BlockedKind {
     fn label(self) -> &'static str {
         match self {
             Self::Permission => "permission",
+            Self::Question => "question",
         }
     }
 }
@@ -186,10 +188,8 @@ impl ProgramStatusReporter {
     }
 
     fn current_status(&mut self, state: &TitleState<'_>) -> ProgramStatus {
-        if state.has_pending_permissions {
-            return ProgramStatus::Blocked {
-                kind: BlockedKind::Permission,
-            };
+        if let Some(kind) = state.blocked_kind {
+            return ProgramStatus::Blocked { kind };
         }
 
         if state.is_busy {
@@ -226,12 +226,12 @@ impl ProgramStatusReporter {
 mod tests {
     use super::*;
 
-    fn title_state(is_busy: bool, has_pending_permissions: bool) -> TitleState<'static> {
+    fn title_state(is_busy: bool, blocked_kind: Option<BlockedKind>) -> TitleState<'static> {
         TitleState {
             session_name: Some("demo"),
             model: None,
             activity: None,
-            has_pending_permissions,
+            blocked_kind,
             cwd: None,
             turn_elapsed: None,
             is_busy,
@@ -264,6 +264,20 @@ mod tests {
     }
 
     #[test]
+    fn formats_blocked_question_distinctly_from_permission() {
+        let escape = format_escape(
+            ProgramStatus::Blocked {
+                kind: BlockedKind::Question,
+            },
+            None,
+        );
+        assert_eq!(
+            escape,
+            "\x1b]7501;state=blocked:app=grok-pi:kind=question\x1b\\"
+        );
+    }
+
+    #[test]
     fn replaces_control_characters_in_message() {
         let escape = format_escape(ProgramStatus::Working, Some("a\x07b\nc"));
         let expected = base64::engine::general_purpose::STANDARD.encode("a b c");
@@ -275,7 +289,7 @@ mod tests {
         let mut reporter = ProgramStatusReporter::new();
         assert_eq!(reporter.clear(), None);
 
-        reporter.update(&title_state(true, false));
+        reporter.update(&title_state(true, None));
         assert_eq!(reporter.clear(), Some(CLEAR_ESCAPE));
         assert_eq!(reporter.clear(), None);
     }
@@ -284,20 +298,20 @@ mod tests {
     fn reports_working_then_done_once_each() {
         let mut reporter = ProgramStatusReporter::new();
 
-        let working = reporter.update(&title_state(true, false)).expect("working");
+        let working = reporter.update(&title_state(true, None)).expect("working");
         assert!(working.contains("state=working"));
-        assert_eq!(reporter.update(&title_state(true, false)), None);
+        assert_eq!(reporter.update(&title_state(true, None)), None);
 
-        let done = reporter.update(&title_state(false, false)).expect("done");
+        let done = reporter.update(&title_state(false, None)).expect("done");
         assert!(done.contains("state=done"));
-        assert_eq!(reporter.update(&title_state(false, false)), None);
+        assert_eq!(reporter.update(&title_state(false, None)), None);
     }
 
     #[test]
     fn pending_permission_reports_blocked_before_busy() {
         let mut reporter = ProgramStatusReporter::new();
         let escape = reporter
-            .update(&title_state(true, true))
+            .update(&title_state(true, Some(BlockedKind::Permission)))
             .expect("blocked report");
         assert!(escape.contains("state=blocked"), "{escape}");
         assert!(escape.contains("kind=permission"), "{escape}");
@@ -306,10 +320,10 @@ mod tests {
     #[test]
     fn failed_run_settles_as_error_with_first_line() {
         let mut reporter = ProgramStatusReporter::new();
-        reporter.update(&title_state(true, false));
+        reporter.update(&title_state(true, None));
         reporter.record_error("boom\nstack line");
 
-        let settled = reporter.update(&title_state(false, false)).expect("error");
+        let settled = reporter.update(&title_state(false, None)).expect("error");
         assert!(settled.contains("state=error"), "{settled}");
         let encoded = base64::engine::general_purpose::STANDARD.encode("boom");
         assert!(settled.contains(&format!(":msg={encoded}")), "{settled}");
@@ -318,13 +332,13 @@ mod tests {
     #[test]
     fn error_recorded_after_settle_reports_immediately() {
         let mut reporter = ProgramStatusReporter::new();
-        reporter.update(&title_state(true, false));
-        let done = reporter.update(&title_state(false, false)).expect("done");
+        reporter.update(&title_state(true, None));
+        let done = reporter.update(&title_state(false, None)).expect("done");
         assert!(done.contains("state=done"), "{done}");
 
         reporter.record_error("boom");
         let failed = reporter
-            .update(&title_state(false, false))
+            .update(&title_state(false, None))
             .expect("error after settle");
         assert!(failed.contains("state=error"), "{failed}");
     }
@@ -332,8 +346,8 @@ mod tests {
     #[test]
     fn reset_forgets_the_previous_run() {
         let mut reporter = ProgramStatusReporter::new();
-        reporter.update(&title_state(true, false));
-        reporter.update(&title_state(false, false));
+        reporter.update(&title_state(true, None));
+        reporter.update(&title_state(false, None));
         reporter.reset();
         assert!(reporter.clear().is_none());
     }

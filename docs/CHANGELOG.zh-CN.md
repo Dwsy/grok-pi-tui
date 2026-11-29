@@ -9,6 +9,14 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **程序状态上报 `blocked:kind=question`，不再只有 `permission`** — `BlockedKind` 原本只有 `Permission` 一个变体，于是每一个“必须由用户回答”的对话框都被当作 `working` 播给终端。Pi 的 `question` 正好覆盖这一面，而 grok-pi 把每次 `ctx.ui.select/confirm/input`、`ask_user_question`、MCP elicitation 和 `exit_plan_mode` 复核全部路由到原生 QuestionView，权限队列始终为空，这个缺口遮蔽的恰好是最常见的阻塞形态。`TitleState::has_pending_permissions: bool` 改为 `blocked_kind: Option<BlockedKind>`，一个字段同时回答“是否阻塞”和“阻塞在什么上”；新增的 `AgentView::blocked_kind()` 由权限队列加三个问答态浮层推导得出。Pi 的 `auth` 变体有意不加：它只由 interactive mode 的 `/login` 阻塞态发出，RPC 驱动的 grok-pi 没有对应界面。
+
+### 修复
+
+- **Web 配置页还摆着一个 Pi 早已删除的安装遥测开关** — Pi 1.7.0 直接删掉了 `enableInstallTelemetry` 与 `PI_TELEMETRY`，而 `showCacheMissNotices` 早在 1.6.1 就拆成了 `notices.{cacheMisses,cacheWarming,compactionCosts,reasoningDrops}`。`ui-config.json` 仍在快捷开关里渲染 `enableInstallTelemetry`，写进去的键会被 Pi 默默丢弃。已移除该开关及 `i18n.json` 中对应的两条文案；剩余每个键在中英两种语言下均可解析。
+
 ## [0.1.15-beta.5] - 2026-11-27
 
 ### 修复

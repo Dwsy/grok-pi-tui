@@ -69,12 +69,6 @@
         "default": false
       },
       {
-        "key": "enableInstallTelemetry",
-        "labelKey": "setting_install_telemetry",
-        "descriptionKey": "setting_install_telemetry_desc",
-        "default": true
-      },
-      {
         "key": "enableAnalytics",
         "labelKey": "setting_analytics",
         "descriptionKey": "setting_analytics_desc",

@@ -564,7 +564,7 @@ mod tests {
             session_name: None,
             model: None,
             activity: None,
-            has_pending_permissions: false,
+            blocked_kind: None,
             cwd: None,
             turn_elapsed: None,
             is_busy,

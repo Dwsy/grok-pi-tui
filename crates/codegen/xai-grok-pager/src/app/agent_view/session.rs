@@ -11,6 +11,7 @@ use crate::app::app_view::InputOutcome;
 use crate::app::cancel_latency::{CancelLatency, CancelOrigin, TurnEnd};
 use crate::app::prompt_ack::{AckSignal, PromptAckWatch};
 use crate::app::subagent::SubagentInfo;
+use crate::notifications::program_status::BlockedKind;
 use crate::scrollback::state::ScrollbackState;
 use crate::scrollback::text_selection::ResolvedSelectionModel;
 use crate::views::prompt_widget::PromptWidget;
@@ -1087,6 +1088,23 @@ impl AgentView {
         self.reset_follow_ups_for_reload();
         dropped_heavy
     }
+    /// What the agent is waiting for, if it is blocked on the user. `has_pending_permissions` is passed in by the
+    /// caller because it also drives the bell, so the check has one owner.
+    ///
+    /// Every surface listed here owns input modally: the prompt area holds the card and the composer cannot submit.
+    pub fn blocked_kind(&self, has_pending_permissions: bool) -> Option<BlockedKind> {
+        if has_pending_permissions {
+            return Some(BlockedKind::Permission);
+        }
+        if self.question_view.is_some()
+            || self.elicitation_view.is_some()
+            || self.plan_approval_view.is_some()
+        {
+            return Some(BlockedKind::Question);
+        }
+        None
+    }
+
     /// Effective turn elapsed time, excluding time spent in question views (accumulated pauses plus the currently open one, on both clocks).
     pub fn turn_elapsed(&self) -> Option<std::time::Duration> {
         let instant_elapsed = self.turn_started_at?.elapsed();
@@ -2567,5 +2585,43 @@ mod reconnect_workflow_maps_tests {
                 .map(|r| r.status.as_str()),
             Some("complete")
         );
+    }
+}
+
+#[cfg(test)]
+mod blocked_kind_tests {
+    use super::super::test_agent_view;
+    use crate::notifications::program_status::BlockedKind;
+
+    #[test]
+    fn idle_agent_is_not_blocked() {
+        let agent = test_agent_view(Some("s1"), std::path::PathBuf::from("/tmp"));
+        assert_eq!(agent.blocked_kind(false), None);
+    }
+
+    #[test]
+    fn pending_permission_wins_over_an_open_question() {
+        let mut agent = test_agent_view(Some("s1"), std::path::PathBuf::from("/tmp"));
+        agent.question_view = Some(crate::views::question_view::QuestionViewState::new(
+            "tc".into(),
+            vec![],
+            Default::default(),
+        ));
+        // A permission request is the stronger claim: it gates the tool, not just the composer.
+        assert_eq!(agent.blocked_kind(true), Some(BlockedKind::Permission));
+    }
+
+    #[test]
+    fn extension_question_blocks_even_though_no_permission_is_queued() {
+        // grok-pi routes every `ctx.ui.select/confirm/input` through the native
+        // QuestionView, so the permission queue stays empty. Reporting `working`
+        // here would hide a dialog the user must answer.
+        let mut agent = test_agent_view(Some("s1"), std::path::PathBuf::from("/tmp"));
+        agent.question_view = Some(crate::views::question_view::QuestionViewState::new(
+            "tc".into(),
+            vec![],
+            Default::default(),
+        ));
+        assert_eq!(agent.blocked_kind(false), Some(BlockedKind::Question));
     }
 }
