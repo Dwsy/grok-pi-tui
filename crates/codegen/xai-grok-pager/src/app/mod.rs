@@ -868,7 +868,7 @@ pub async fn run_external_deferred(
             materialized,
             bg_update_rx,
             writer_event_rx,
-            resume_session_dir,
+            resume_session_dir.clone(),
         );
         tokio::pin!(loop_run);
         loop {

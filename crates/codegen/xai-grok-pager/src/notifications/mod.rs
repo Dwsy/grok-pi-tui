@@ -61,7 +61,7 @@ impl ProgramResumeReporter {
         if self.reported.as_deref() == Some(sequence.as_str()) {
             return;
         }
-        self.reported = Some(sequence);
+        self.reported = Some(sequence.clone());
         writer.emit(sequence.into_bytes());
     }
 
@@ -286,6 +286,14 @@ impl NotificationService {
         if let Some(reporter) = self.program_resume.as_mut() {
             reporter.report(command, &self.escape_writer);
         }
+    }
+
+    /// Whether the terminal asked for progress/resume reports at all.
+    ///
+    /// Callers that would have to build a report payload check this first, so a terminal without the token
+    /// costs no per-frame work.
+    pub fn wants_program_resume(&self) -> bool {
+        self.program_resume.is_some()
     }
 
     /// Returns `true` if a terminal notification for `ApprovalRequired` has already been emitted and should not be repeated.
@@ -937,7 +945,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut svc = NotificationService::new_for_test(NotificationConfig::default());
         svc.escape_writer = EscapeWriter::new(tx, WriterSync::new());
-        assert!(svc.program_resume.is_none());
+        assert!(!svc.wants_program_resume());
         svc.report_program_resume(Some(&resume_cmd("abc")));
         assert!(rx.try_recv().is_err(), "no token, nothing to report to");
     }

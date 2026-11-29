@@ -7659,8 +7659,10 @@ impl AppView {
                 .get_or_insert_with(String::new)
                 .push_str(&esc);
         }
-        self.notification_service
-            .report_program_resume(self.program_resume_command());
+        if self.notification_service.wants_program_resume() {
+            self.notification_service
+                .report_program_resume(self.program_resume_command().as_ref());
+        }
     }
 
     /// The command a terminal runs to bring the active session back (OSC 7577), or `None` while it has nothing
