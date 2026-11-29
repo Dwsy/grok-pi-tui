@@ -100,6 +100,7 @@ pub(crate) fn test_app() -> AppView {
         current_ui: xai_grok_shell::agent::config::UiConfig::default(),
         status_line: Default::default(),
         cwd: std::path::PathBuf::from("/tmp"),
+        session_dir: None,
         cwd_has_git_ancestor: false,
         acp_tx: tx,
         scratch: crate::scrollback::render::ScratchBuffer::new(),

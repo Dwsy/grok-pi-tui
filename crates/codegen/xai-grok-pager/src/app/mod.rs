@@ -691,6 +691,10 @@ pub async fn run_external_deferred(
         product_version,
     } = start;
 
+    // Take the terminal's OSC 7577 token before anything can spawn a child: a process that inherited it could
+    // replace this one's resume command.
+    crate::notifications::program_resume::take_token_once();
+
     xai_tty_utils::redirect_native_stderr();
     let screen_mode_override = screen_mode_relaunch::take_screen_mode_env_override();
     let raw_config = xai_grok_shell::config::load_effective_config()
@@ -864,6 +868,7 @@ pub async fn run_external_deferred(
             materialized,
             bg_update_rx,
             writer_event_rx,
+            resume_session_dir,
         );
         tokio::pin!(loop_run);
         loop {
@@ -1544,6 +1549,8 @@ pub async fn run(
         materialized,
         bg_update_rx,
         writer_event_rx,
+        // Stock Grok has no `--session-dir`; only the grok-pi host passes one.
+        None,
     )
     .await;
     signal_handler::clear_quit_notify();

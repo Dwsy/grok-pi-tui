@@ -142,6 +142,9 @@ xai-grok-sandbox = { path = "../xai-grok-sandbox", default-features = false }
 # Base64 encoding for image data
 base64 = { workspace = true }
 
+# Program Resume Protocol (OSC 7577) authenticates its report with a plain SHA-256
+sha2 = { workspace = true }
+
 # Image decoding/resizing for clipboard image validation before send
 image = { workspace = true, features = ["png", "jpeg", "tiff", "gif", "webp"] }
 

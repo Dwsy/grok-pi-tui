@@ -13,6 +13,7 @@ use crate::input::line_editor::{LineEditOutcome, LineEditor};
 use crate::input::mouse::{MouseScrollState, ScrollConfig, ScrollDirection};
 use crate::key;
 use crate::notifications::NotificationService;
+use crate::notifications::program_resume as resume;
 use crate::render::draw::CursorState;
 use crate::scrollback::render::ScratchBuffer;
 use crate::views::prompt_widget::PromptWidget;
@@ -860,6 +861,8 @@ pub struct AppView {
     pub(super) timeline_host: Option<String>,
     pub(super) timeline_saving: bool,
     pub cwd: PathBuf,
+    /// Explicit `--session-dir`, repeated in the OSC 7577 resume command. `None` uses Pi's default.
+    pub session_dir: Option<String>,
     /// Whether the cwd is inside a git repository (any ancestor has `.git`).
     /// Pre-computed at startup so dispatch stays free of filesystem I/O.
     pub cwd_has_git_ancestor: bool,
@@ -1774,6 +1777,7 @@ impl AppView {
             timeline_host: None,
             timeline_saving: false,
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            session_dir: None,
             cwd_has_git_ancestor: std::env::current_dir()
                 .ok()
                 .is_some_and(|c| c.ancestors().any(|p| p.join(".git").exists())),
@@ -7655,6 +7659,33 @@ impl AppView {
                 .get_or_insert_with(String::new)
                 .push_str(&esc);
         }
+        self.notification_service
+            .report_program_resume(self.program_resume_command());
+    }
+
+    /// The command a terminal runs to bring the active session back (OSC 7577), or `None` while it has nothing
+    /// to resume.
+    ///
+    /// Mirrors `format_external_resume_command`, the quit hint: `grok-pi [--session-dir <dir>] --session <id>`
+    /// in the session's directory.
+    fn program_resume_command(&self) -> Option<resume::ProgramResumeCommand> {
+        let session_id = self.active_session_id().filter(|id| !id.is_empty())?;
+        let mut argv = vec!["grok-pi".to_owned()];
+        if let Some(dir) = self
+            .session_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            argv.push("--session-dir".to_owned());
+            argv.push(dir.to_owned());
+        }
+        argv.push("--session".to_owned());
+        argv.push(session_id.to_owned());
+        Some(resume::ProgramResumeCommand {
+            argv,
+            cwd: Some(self.cwd.to_string_lossy().into_owned()),
+        })
     }
 }
 #[cfg(test)]

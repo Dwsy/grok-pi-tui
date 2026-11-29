@@ -1,6 +1,7 @@
 pub mod config;
 pub mod focus;
 pub mod hooks;
+pub mod program_resume;
 pub mod program_status;
 pub mod progress;
 pub mod protocol;
@@ -12,6 +13,7 @@ pub mod tmux;
 use std::time::{Duration, Instant};
 
 use crate::render::draw::EscapeWriter;
+use program_resume::{ProgramResumeCommand, ProgramResumeSender};
 
 /// Ghostty resets the OSC 9;4 progress indicator after ~15 s of silence.
 /// Re-send the sequence at this interval to keep it alive.
@@ -28,6 +30,52 @@ pub struct NotificationEvent {
     pub title: String,
     pub body: String,
     pub session_id: Option<String>,
+}
+
+/// Reports how to resume this session to terminals that support OSC 7577.
+///
+/// The terminal holds one command per process. It is replaced when the command changes (new, resumed or forked
+/// session, first message written) and cleared when the user quits.
+struct ProgramResumeReporter {
+    sender: ProgramResumeSender,
+    /// The command the terminal currently holds for this process. `None` when it holds none.
+    reported: Option<String>,
+}
+
+impl ProgramResumeReporter {
+    fn new(token: String) -> Self {
+        Self {
+            sender: ProgramResumeSender::new(token),
+            reported: None,
+        }
+    }
+
+    /// Report `command` if it changed since the last report.
+    ///
+    /// A command the protocol cannot carry is cleared instead, so the terminal does not resume an older one in
+    /// its place.
+    fn report(&mut self, command: Option<&ProgramResumeCommand>, writer: &EscapeWriter) {
+        let sequence = command
+            .and_then(|cmd| program_resume::format_resume(cmd, &self.sender))
+            .unwrap_or_else(|| program_resume::format_clear(&self.sender));
+        if self.reported.as_deref() == Some(sequence.as_str()) {
+            return;
+        }
+        self.reported = Some(sequence);
+        writer.emit(sequence.into_bytes());
+    }
+
+    /// Remove the command because the user quit.
+    ///
+    /// Ending grok-pi through the terminal (`SIGHUP`, `SIGTERM`) never reaches this, because that is exactly
+    /// when the terminal needs the command.
+    fn clear(&mut self, writer: &EscapeWriter) {
+        if self.reported.is_none() {
+            return;
+        }
+        self.reported = None;
+        writer.emit(program_resume::format_clear(&self.sender).into_bytes());
+    }
 }
 
 pub struct NotificationService {
@@ -47,6 +95,8 @@ pub struct NotificationService {
     permission_notified: bool,
     /// Out-of-band escape queue for notification/shutdown escapes; see [`EscapeWriter`](crate::render::draw::EscapeWriter).
     escape_writer: EscapeWriter,
+    /// Reports how to resume this session to terminals that support OSC 7577. `None` without a token.
+    program_resume: Option<ProgramResumeReporter>,
 }
 
 impl NotificationService {
@@ -71,6 +121,7 @@ impl NotificationService {
             progress_last_sent: None,
             permission_notified: false,
             escape_writer,
+            program_resume: program_resume::take_token_once().map(ProgramResumeReporter::new),
         }
     }
 
@@ -221,6 +272,20 @@ impl NotificationService {
         }
         self.clear_progress_into(&mut buf);
         self.escape_writer.emit(buf);
+        // A deliberate quit removes the command. A process ended by the terminal (SIGHUP, SIGTERM) never
+        // reaches this, which is exactly when the terminal needs the command to resume the session.
+        if let Some(reporter) = self.program_resume.as_mut() {
+            reporter.clear(&self.escape_writer);
+        }
+    }
+
+    /// Tell the terminal which command brings the current session back after a restart (OSC 7577).
+    ///
+    /// A no-op when the terminal did not hand over a token. Call it whenever the active session changes.
+    pub fn report_program_resume(&mut self, command: Option<&ProgramResumeCommand>) {
+        if let Some(reporter) = self.program_resume.as_mut() {
+            reporter.report(command, &self.escape_writer);
+        }
     }
 
     /// Returns `true` if a terminal notification for `ApprovalRequired` has already been emitted and should not be repeated.
@@ -280,6 +345,7 @@ impl NotificationService {
             progress_last_sent: None,
             permission_notified: false,
             escape_writer: EscapeWriter::disconnected(),
+            program_resume: None,
         }
     }
 }
@@ -777,5 +843,102 @@ mod tests {
             body: "Done".into(),
             session_id: None,
         });
+    }
+
+    /// A reporter with a fixed token, so these tests do not touch the process environment.
+    fn reporter_svc() -> (NotificationService, std::sync::mpsc::Receiver<Vec<u8>>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut svc = NotificationService::new_for_test(NotificationConfig::default());
+        svc.escape_writer = EscapeWriter::new(tx, WriterSync::new());
+        svc.program_resume = Some(ProgramResumeReporter {
+            sender: ProgramResumeSender {
+                token: "tok".to_owned(),
+                pid: 7,
+                time: 1_700_000_000,
+            },
+            reported: None,
+        });
+        (svc, rx)
+    }
+
+    fn resume_cmd(session: &str) -> ProgramResumeCommand {
+        ProgramResumeCommand {
+            argv: vec![
+                "grok-pi".to_owned(),
+                "--session".to_owned(),
+                session.to_owned(),
+            ],
+            cwd: Some("/repo".to_owned()),
+        }
+    }
+
+    #[test]
+    fn resume_reports_once_and_not_again_for_the_same_command() {
+        let (mut svc, rx) = reporter_svc();
+        let cmd = resume_cmd("abc");
+        svc.report_program_resume(Some(&cmd));
+        let first = rx.try_recv().expect("one report");
+        assert!(
+            String::from_utf8_lossy(&first).starts_with("\x1b]7577;"),
+            "starts like OSC 7577"
+        );
+
+        // The tick calls this every frame; an unchanged command must not re-send.
+        svc.report_program_resume(Some(&cmd));
+        assert!(
+            rx.try_recv().is_err(),
+            "an unchanged command is not re-sent"
+        );
+    }
+
+    #[test]
+    fn resume_replaces_the_command_when_the_session_changes() {
+        let (mut svc, rx) = reporter_svc();
+        svc.report_program_resume(Some(&resume_cmd("one")));
+        let first = rx.try_recv().expect("first report");
+        svc.report_program_resume(Some(&resume_cmd("two")));
+        let second = rx.try_recv().expect("second report");
+        assert_ne!(first, second, "a new session must replace the command");
+    }
+
+    #[test]
+    fn resume_without_a_command_clears() {
+        let (mut svc, rx) = reporter_svc();
+        svc.report_program_resume(Some(&resume_cmd("abc")));
+        rx.try_recv().expect("first report");
+        svc.report_program_resume(None);
+        let cleared = rx.try_recv().expect("clear report");
+        assert!(
+            String::from_utf8_lossy(&cleared).contains(":clear=1:"),
+            "no session means the terminal holds no command"
+        );
+    }
+
+    #[test]
+    fn shutdown_clears_the_command() {
+        let (mut svc, rx) = reporter_svc();
+        svc.report_program_resume(Some(&resume_cmd("abc")));
+        rx.try_recv().expect("first report");
+        svc.shutdown();
+        let mut saw_clear = false;
+        while let Ok(bytes) = rx.try_recv() {
+            if String::from_utf8_lossy(&bytes).contains(":clear=1:") {
+                saw_clear = true;
+            }
+        }
+        assert!(
+            saw_clear,
+            "a deliberate quit must remove the resume command"
+        );
+    }
+
+    #[test]
+    fn report_is_a_no_op_without_a_token() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut svc = NotificationService::new_for_test(NotificationConfig::default());
+        svc.escape_writer = EscapeWriter::new(tx, WriterSync::new());
+        assert!(svc.program_resume.is_none());
+        svc.report_program_resume(Some(&resume_cmd("abc")));
+        assert!(rx.try_recv().is_err(), "no token, nothing to report to");
     }
 }

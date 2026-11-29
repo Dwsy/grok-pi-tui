@@ -24,6 +24,7 @@
 | Multiline / Vim mode | 原生 | Grok slash/settings |
 | Theme / timestamps / mouse | 原生+适配 | Grok appearance/input；Pi 主题 JSON 经 `theme::pi` 映射为 Grok `Theme`，`/theme` 可选 `pi:<name>`；内置实验性 `pi:transparent`（暗色）与 `pi:transparent-light`（浅色）将主画布交给终端默认背景（用于终端透明度/毛玻璃），同时保留选中态、代码、diff 与工具表面的实色；F2 可控制 OSC 9;4 terminal-tab progress，默认关闭 |
 | 程序状态（OSC 7501） | Native+Pager | Pager 用与标签标题同源的 `TitleState` 推导 `idle/working/blocked/done/error`，经 `[ui.notifications].program_status`（默认开）上报。Pi 的 RPC 模式从不调用 `setProgramStatus`，因此由 Pager 合成而非转发 |
+| 程序恢复（OSC 7577） | Native+Pager | Pager 通过与会话目录绑定的 `grok-pi [--session-dir <dir>] --session <id>` 上报，用终端下发的 `OSC7577_TOKEN` 认证（任何子进程启动前即从环境取出，每进程只读一次）。当前会话变化时替换命令，主动退出时清除，被终端杀死（`SIGHUP`/`SIGTERM`）时保留 —— 那正是终端需要恢复的时刻。Pi 自带的 reporter 只在其 interactive 模式运行，grok-pi 从不进入 |
 | Markdown / code blocks | 原生+适配 | Pi text/reasoning → ACP chunks → `xai-grok-markdown` |
 | Tool cards | 原生+适配 | Pi tool events → ACP ToolCall；`read`/`bash`/`edit`/`write`/`grep`/`find`/`ls` 投影到原生卡 |
 | 工具调用密度 | 原生+适配 | F2 → Appearance → Tool calls → Tool call density，另有 `/density`：五档（Detailed / Diff focus / Balanced / Grouped / Compact）决定编辑是展开 diff 还是一行 `+N/-M`、shell 是否保留输出预览、哪些工具调用连续行折叠成一行。即时生效并持久化为 `[ui].tool_call_density`；已下线的 `collapsed_edit_blocks` / `group_tool_verbs` 键在首次读取时迁移。 |
