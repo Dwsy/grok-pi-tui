@@ -9,17 +9,39 @@
 
 ## [Unreleased]
 
+## [0.1.16] - 2026-12-03
+
 ### 新增
+
+- **`/review` 的 diff 与文件预览支持语法高亮** — Pi 早已向自定义工具和扩展导出 `highlightCode` / `getLanguageFromPath`，但只有 `@file` 预览用到，review 浮层的代码块全是纯文本。`createPiCodeHighlighter` 收进 `pi-grok-tui-kit` 共用一份懒加载 loader（不影响 `jiti` 启动和独立 `bun test`）。文件预览高亮整个缓冲区；diff 先把带上下文的 hunk 拼成一段再高亮，多行字符串或块注释不会在 hunk 边界被切断错色。`+`/`-` 保留自己的颜色，代码使用语法色，结果按源码缓存，重复渲染不再重复计算。
+
+- **通过 OSC 7577 实现程序恢复** — 支持 Program Resume Protocol 的终端现在能从 Grok Pager 得知「重启后用哪条命令把会话接回来」。Pi 自带的 reporter 只运行在它的 interactive 模式里，而 RPC 驱动的 grok-pi 从不进入该模式，因此由 Pager 上报：`grok-pi [--session-dir <dir>] --session <id>`，在会话所在目录执行，用终端下发的 `OSC7577_TOKEN` 认证。该 token 会在任何子进程得以继承之前就从环境中取出，之后每进程只读一次；当前会话变化时替换命令，主动退出时清除，而被终端以 `SIGHUP`/`SIGTERM` 结束时保留 —— 那正是终端需要恢复的时刻。
+
+- **Remote TUI 跟随真实 PTY 尺寸，且每次启动独占传输目录** — Pager 在启动、resize/焦点事件以及弹窗打开期间的 100ms 探测中采样终端尺寸，只发一条带当前尺寸的 `pi/ui/remote_tui/resize`。适配器改为原子替换 `<meta>.viewport.json`，不再向 keyfile 追加 resize 记录，因此 resize 后新开的浮层和屏幕上的浮层拿到同一份快照。每次 grok-pi 启动把 meta、viewport 和 keyfile 放进退出即清理的私有临时目录，扩展源码仍留在共享内容寻址缓存；嵌套启动不再继承父进程的传输路径。TS host 监听目录变化，50ms 轮询作为兜底，无需按键事件即可重排布局。
+
+### 变更
 
 - **程序状态上报 `blocked:kind=question`，不再只有 `permission`** — `BlockedKind` 原本只有 `Permission` 一个变体，于是每一个“必须由用户回答”的对话框都被当作 `working` 播给终端。Pi 的 `question` 正好覆盖这一面，而 grok-pi 把每次 `ctx.ui.select/confirm/input`、`ask_user_question`、MCP elicitation 和 `exit_plan_mode` 复核全部路由到原生 QuestionView，权限队列始终为空，这个缺口遮蔽的恰好是最常见的阻塞形态。`TitleState::has_pending_permissions: bool` 改为 `blocked_kind: Option<BlockedKind>`，一个字段同时回答“是否阻塞”和“阻塞在什么上”；新增的 `AgentView::blocked_kind()` 由权限队列加三个问答态浮层推导得出。Pi 的 `auth` 变体有意不加：它只由 interactive mode 的 `/login` 阻塞态发出，RPC 驱动的 grok-pi 没有对应界面。
 
-### 新增
+- **大型 Remote TUI 弹窗按原生规则暗化背景** — 当弹窗宽高都超过可绘制区域一半时，`render_remote_tui_overlay_surface` 复用原生 picker 的 `dim_area(buf, area, theme.bg_base, 0.5)`。随后重置并重绘弹窗矩形，只有背景被压暗；小弹窗和 inline 帧不影响周围 scrollback。四个单测覆盖门槛与重绘顺序。
 
-- **通过 OSC 7577 实现程序恢复** — 支持 Program Resume Protocol 的终端现在能从 Grok Pager 得知「重启后用哪条命令把会话接回来」。Pi 自带的 reporter 只运行在它的 interactive 模式里，而 RPC 驱动的 grok-pi 从不进入该模式，因此由 Pager 上报：`grok-pi [--session-dir <dir>] --session <id>`，在会话所在目录执行，用终端下发的 `OSC7577_TOKEN` 认证。该 token 会在任何子进程得以继承之前就从环境中取出，之后每进程只读一次；当前会话变化时替换命令，主动退出时清除，而被终端以 `SIGHUP`/`SIGTERM` 结束时保留 —— 那正是终端需要恢复的时刻。
+- **Pi 扩展错误带上来源** — `extension_error` 通知会在消息前加上扩展目录/名称以及事件名（若有），不用翻日志就能看出是哪个内置浮层报错。
 
 ### 修复
 
 - **Web 配置页还摆着一个 Pi 早已删除的安装遥测开关** — Pi 1.7.0 直接删掉了 `enableInstallTelemetry` 与 `PI_TELEMETRY`，而 `showCacheMissNotices` 早在 1.6.1 就拆成了 `notices.{cacheMisses,cacheWarming,compactionCosts,reasoningDrops}`。`ui-config.json` 仍在快捷开关里渲染 `enableInstallTelemetry`，写进去的键会被 Pi 默默丢弃。已移除该开关及 `i18n.json` 中对应的两条文案；剩余每个键在中英两种语言下均可解析。
+
+- **edit 卡片行号和栏宽不再错位** — `oldText` 超出 patch 的上下文窗口时，适配器找不到整段文本便回退到第 1 行，把实际从第 329 行开始的区域画成 `6..16`。现在按最长公共行段定位，并把跳过的行数计入 old→new 映射。Pager 的栏宽改为按整张卡片的所有 hunk 计算，第二个位于第 201 行的区域不会把第一个区域的内容列挤偏。
+
+- **会话路径查找不再无条件探测 PSM** — `resolve_session_path` 先确认数据库文件存在再查询；没有 PSM 的环境跳过端口探测，仍会回退到磁盘扫描。
+
+- **会话替换后陈旧 UI 上下文不再抛错** — mentions 与 tree 把 `ctx.ui` 的读取挪进 try 块，shortcut-manager 在 `session_shutdown` 时清空缓存的 ctx。
+
+### 验证
+
+- `bun test --timeout 15000 extensions/pi-grok-tui-kit/ extensions/pi-grok-mentions/ extensions/pi-grok-tree/ extensions/pi-grok-review/ extensions/pi-grok-remote-tui/ extensions/pi-grok-config/ extensions/pi-grok-goal/` → **128 通过、0 失败、1,271 个断言**，覆盖 16 个文件。
+- `git diff --check` 干净；changelog 自检（66 段）与 `0.1.16` 的 `--with-prereleases` 严格提取均通过。
+- 未本地运行任何 Cargo 命令 —— 按 `AGENTS.md`，Rust 验证交给 GitHub Actions Linux（`pi-slim-linux-checks.yml`，`scope=all`）与本 tag 的六平台 `release.yml` 构建。
 
 ## [0.1.15-beta.5] - 2026-11-27
 

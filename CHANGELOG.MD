@@ -6,17 +6,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.16] - 2026-12-03
+
 ### Added
+
+- **`/review` now syntax-highlights its diff and file panes** — Pi already exports `highlightCode` and `getLanguageFromPath` for custom tools and extensions, but only `@file`'s preview used them, so the review overlay rendered every code block as plain text. `createPiCodeHighlighter` moved into `pi-grok-tui-kit` so every overlay shares one loader (still lazily required, so `jiti` startup and standalone `bun test` are unaffected). The file pane highlights the whole buffer; the diff pane re-assembles the changed hunks **with their context lines** before highlighting, so a multi-line string or a block comment still colors correctly instead of being cut at the hunk boundary. The `+`/`-` markers keep their own colors while the code carries the syntax colors, and results are cached by source text so re-rendering the same diff stays free.
+
+- **Program resume through OSC 7577** — Grok Pager now tells terminals that support the Program Resume Protocol which command brings the session back after the terminal restarts. Pi's own reporter only runs in its interactive mode, which the RPC-driven grok-pi never enters, so this is a Pager reporter: `grok-pi [--session-dir <dir>] --session <id>` run in the session's directory, authenticated with the `OSC7577_TOKEN` the terminal sets. The token is taken out of the environment before any child process can inherit it and then read once per process; the report is replaced when the active session changes, cleared on a deliberate quit, and left in place when the terminal ends grok-pi on `SIGHUP`/`SIGTERM`, because that is exactly when the terminal resumes it.
+
+- **Remote TUI follows the live PTY size and owns a private transport** — Pager samples the terminal on startup, on resize/focus and on a 100 ms probe while a component is open, then publishes one `pi/ui/remote_tui/resize` notification with the current size. `pi-grok-adapter` atomically replaces `<meta>.viewport.json` instead of appending resize records to the keyfile, so overlays opened after a resize and overlays already on screen see the same snapshot. Each grok-pi process now writes its meta, viewport and keyfile into a private temp directory that is removed on exit, while the extension source stays in the shared content-addressed cache; nested invocations no longer inherit the parent's transport path. The host watches the directory, keeps the 50 ms drain as a fallback, and re-layouts on viewport replacement without needing a key event.
+
+### Changed
 
 - **Program status reports `blocked:kind=question`, not only `permission`** — `BlockedKind` had a single `Permission` variant, so every dialog the user must answer was reported to the terminal as `working`. Pi's `question` kind covers the same surface, and grok-pi routes every `ctx.ui.select/confirm/input`, `ask_user_question`, MCP elicitation, and `exit_plan_mode` review through the native QuestionView with an empty permission queue, so the gap hid the most frequent blockers. `TitleState::has_pending_permissions: bool` became `blocked_kind: Option<BlockedKind>`, letting one field answer both "is it blocked" and "on what", and the new `AgentView::blocked_kind()` derives it from the permission queue plus the three question-owned overlays. Pi's `auth` kind is deliberately not added: it is emitted by interactive mode's `/login` block only, which the RPC-driven grok-pi has no surface for.
 
-### Added
+- **Large Remote TUI overlays dim the surrounding frame** — `render_remote_tui_overlay_surface` now calls the same `dim_area(buf, area, theme.bg_base, 0.5)` native pickers use when the frame spans more than half the drawable width and height. The frame rectangle is reset and repainted afterwards, so only the background is flattened; small overlays and inline frames leave surrounding scrollback untouched. Four unit tests cover the threshold and repaint order.
 
-- **Program resume through OSC 7577** — Grok Pager now tells terminals that support the Program Resume Protocol which command brings the session back after the terminal restarts. Pi's own reporter only runs in its interactive mode, which the RPC-driven grok-pi never enters, so this is a Pager reporter: `grok-pi [--session-dir <dir>] --session <id>` run in the session's directory, authenticated with the `OSC7577_TOKEN` the terminal sets. The token is taken out of the environment before any child process can inherit it and then read once per process; the report is replaced when the active session changes, cleared on a deliberate quit, and left in place when the terminal ends grok-pi on `SIGHUP`/`SIGTERM`, because that is exactly when the terminal resumes it.
+- **Pi extension errors name their source** — `extension_error` notifications now prefix the message with the extension directory/name and, when present, the event name, so a failure from a bundled overlay is identifiable without opening logs.
 
 ### Fixed
 
 - **The web config page offered install telemetry that Pi no longer has** — Pi 1.7.0 removed `enableInstallTelemetry` and `PI_TELEMETRY` outright, and `showCacheMissNotices` was split into `notices.{cacheMisses,cacheWarming,compactionCosts,reasoningDrops}` back in 1.6.1. `ui-config.json` still rendered `enableInstallTelemetry` in its quick toggles, so the switch wrote a key that Pi silently dropped. Removed it and its two `i18n.json` strings; every remaining key now resolves in both languages.
+
+- **Edit cards kept the right line numbers and a stable gutter** — When `oldText` was longer than the patch's ±context window, `pi-grok-adapter` could not find it in the hunk and fell back to line 1, rendering a region that started at line 329 as `6..16`. It now anchors on the longest shared line run and carries the skipped prefix into the old→new mapping. Pager computes gutter width across every hunk of one edit card, so a second region at line 201 no longer shifts the first region's content column.
+
+- **Session path lookup no longer probes PSM unconditionally** — `resolve_session_path` checks that the database file exists before querying it, so environments without PSM skip the port probe and still fall back to the disk scan.
+
+- **Stale UI contexts no longer throw after session replacement** — mentions and tree defer reading `ctx.ui` until inside their try blocks, and shortcut-manager clears its cached context on `session_shutdown`.
+
+### Verification
+
+- `bun test --timeout 15000 extensions/pi-grok-tui-kit/ extensions/pi-grok-mentions/ extensions/pi-grok-tree/ extensions/pi-grok-review/ extensions/pi-grok-remote-tui/ extensions/pi-grok-config/ extensions/pi-grok-goal/` → **128 pass, 0 fail, 1,271 expect() calls** across 16 files.
+- `git diff --check` is clean; changelog self-test (66 sections) and strict extraction for `0.1.16` with `--with-prereleases` pass.
+- No local Cargo command was run — per `AGENTS.md`, Rust verification is delegated to GitHub Actions Linux (`pi-slim-linux-checks.yml`, `scope=all`) and the six-platform `release.yml` build for this tag.
 
 ## [0.1.15-beta.5] - 2026-11-27
 
