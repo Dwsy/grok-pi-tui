@@ -26,10 +26,10 @@ Focused engineering guardrails for `grok-pi`'s Remote TUI bridge and bundled Typ
 2. **Isolate scroll and background tint when an overlay is open.**
    - Absorb unhandled mouse events (including macOS trackpad `ScrollLeft`/`ScrollRight` emitted alongside vertical scroll) and gate `dispatch_scroll` / `tick_scroll` while `remote_tui_id.is_some()` (`71ef2edc`).
    - In `render_remote_tui_overlay_surface`, reset covered cells and fill transparent span backgrounds with `theme.bg_base` so underlying text or tint never bleeds through.
-3. **Preserve end-to-end terminal `resize` across all 3 layers.**
-   - Pager (`app_view.rs`): on `Event::Resize(cols, rows)` when `self.external_agent`, emit `Effect::RemoteTuiResize { id: remote_tui_id.clone(), cols, rows }` -> `pi/ui/remote_tui/resize` (`245eb477`).
-   - Adapter (`pi_adapter.rs` / `agent.rs`): always persist `{ cols, rows }` to `<meta>.viewport.json` (so overlays opened *after* a resize use live dimensions) and append keyfile `op: "resize"` if an overlay is active.
-   - TS Host (`transport.ts` / `layout.ts` / `host.ts`): coalesce consecutive `resize` events, update `tui.terminal` + `process.env.PI_GROK_REMOTE_TUI_{WIDTH,ROWS}`, recompute layout, call `component.invalidate?.()`, and `pushFrame()`.
+3. **Publish the live PTY size throughout a grok-pi launch.**
+   - Pager samples the terminal at startup and during input, including focus and resize events. While a Remote TUI is open, a 100ms probe covers size changes without events. Each valid size change emits `Effect::RemoteTuiResize { cols, rows }` via `pi/ui/remote_tui/resize`.
+   - The adapter atomically replaces `<meta>.viewport.json` with the latest `{ cols, rows }`. The meta file, viewport and keys live in a private directory for each grok-pi process. Extension source stays in the shared content-addressed cache.
+   - The TS host reads the snapshot when opening a component and watches the transport directory for replacements. The existing 50ms poll covers missed notifications. Each new size updates `tui.terminal` and `PI_GROK_REMOTE_TUI_{WIDTH,ROWS}`, recomputes the layout, invalidates components and publishes the frame.
 4. **Mirror every new TS module in Rust injectors.**
    - Any new runtime `.ts` file added to `extensions/pi-grok-{remote-tui,tui-kit,mentions,tree,review,config}/` MUST be embedded via `include_str!` in its corresponding Rust injector under `crates/codegen/xai-grok-pager-bin/src/bin/grok_pi/{remote_tui_extension,tui_kit,mentions_extension,tree_extension,review_extension,config_extension}.rs`, or packaged binaries will fail at runtime with `ERR_MODULE_NOT_FOUND`.
 
@@ -79,6 +79,10 @@ Focused engineering guardrails for `grok-pi`'s Remote TUI bridge and bundled Typ
 3. **Reuse Pi's `highlightCode` safely in file previews.**
    - Expand tabs before highlighting and cache highlighted lines per file (`76b72cbb`).
    - `highlightTerms` in `extensions/pi-grok-tui-kit/frame.ts` MUST split by ANSI CSI/OSC escape sequences and only run regex replacement on visible text segments so Markdown / syntax-highlighted lines are never corrupted by numeric or short search terms (e.g. `38`, `3m`).
+   - `createPiCodeHighlighter` lives in `extensions/pi-grok-tui-kit/frame.ts` and is exported from `pi-grok-tui-kit/index.ts`. Do NOT copy it into an extension — the loader is lazy (`require` inside the function) so `jiti` startup stays light, and the module is already embedded in every Rust injector.
+   - Callers pass it in as an option (`highlightFile?: (code, relPath) => string[] | undefined`) so tests can inject a stub; the production path builds it from a lazily imported `@earendil-works/pi-coding-agent`.
+   - Diff previews MUST re-assemble the changed hunks **with their context lines** into one buffer before highlighting, otherwise a multi-line string or block comment is cut at the hunk boundary and mis-colors. Keep the `+`/`-` markers on their own semantic colors and let the code carry the syntax colors.
+   - A `string[]` result that is not line-aligned with the source is a bug: fall back to plain text instead of rendering misaligned rows.
 4. **Use theme-aware Codex-style palettes and short model names.**
    - Dark terminals require high-luminance pastels (modeled on `~/Dev/AI/codex/codex-rs/tui/src/thread_color.rs`); auto-switch to richer tones on light terminals (`245eb477`).
    - Always display `shortModelName(model)` (segment after the last `/`) in both `/resume` and `@session` (`26b1dbb0`, `76b72cbb`).
