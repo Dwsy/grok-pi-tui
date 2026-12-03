@@ -59,5 +59,9 @@ export default function (pi: ExtensionAPI): void {
     publishRegistryToHost(ctx.ui);
   });
 
+  pi.on("session_shutdown", () => {
+    state.latestCtx = null;
+  });
+
   registerShortcutCommand(pi);
 }

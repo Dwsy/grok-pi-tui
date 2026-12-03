@@ -87,10 +87,10 @@ export default function treeExtension(pi: ExtensionAPI): void {
       }
 
       if (isGrokPiHost()) {
-        const ui = ctx.ui as unknown as {
-          setStatus?: (key: string, text?: string) => void;
-        };
         try {
+          const ui = ctx.ui as unknown as {
+            setStatus?: (key: string, text?: string) => void;
+          };
           ui.setStatus?.(
             INSERT_STATUS_KEY,
             JSON.stringify({
@@ -103,7 +103,7 @@ export default function treeExtension(pi: ExtensionAPI): void {
           );
           ui.setStatus?.(INSERT_STATUS_KEY, undefined);
         } catch {
-          // RPC transport closed; ignore.
+          // RPC transport closed or ctx became stale after session replacement; ignore.
         }
       } else {
         await ctx.navigateTree(result.entryId, { summarize: result.summarize });

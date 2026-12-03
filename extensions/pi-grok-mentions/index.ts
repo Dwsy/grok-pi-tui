@@ -889,8 +889,8 @@ export default function mentions(pi: ExtensionAPI) {
     insertText: string,
   ): void {
     if (isGrokPiHost()) {
-      const ui = ctx.ui as unknown as PatchableUi;
       try {
+        const ui = ctx.ui as unknown as PatchableUi;
         ui.setStatus?.(
           INSERT_STATUS_KEY,
           JSON.stringify({
@@ -903,18 +903,22 @@ export default function mentions(pi: ExtensionAPI) {
         );
         ui.setStatus?.(INSERT_STATUS_KEY, undefined);
       } catch {
-        // RPC transport closed; ignore.
+        // RPC transport closed or ctx became stale after session replacement; ignore.
       }
     } else {
-      const editorUi = ctx.ui as unknown as {
-        getEditorText?: () => string;
-        setEditorText?: (text: string) => void;
-      };
-      if (typeof editorUi.setEditorText === "function") {
-        const existing =
-          typeof editorUi.getEditorText === "function" ? editorUi.getEditorText() : "";
-        const sep = existing && !/\s$/.test(existing) ? " " : "";
-        editorUi.setEditorText(`${existing}${sep}${insertText} `);
+      try {
+        const editorUi = ctx.ui as unknown as {
+          getEditorText?: () => string;
+          setEditorText?: (text: string) => void;
+        };
+        if (typeof editorUi.setEditorText === "function") {
+          const existing =
+            typeof editorUi.getEditorText === "function" ? editorUi.getEditorText() : "";
+          const sep = existing && !/\s$/.test(existing) ? " " : "";
+          editorUi.setEditorText(`${existing}${sep}${insertText} `);
+        }
+      } catch {
+        // Ignore stale ctx after session replacement.
       }
     }
   }
