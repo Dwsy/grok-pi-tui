@@ -21,6 +21,7 @@ import {
 } from "@earendil-works/pi-tui";
 import {
   computeSplitGeometry,
+  createPiCodeHighlighter,
   detectNerdFontSupport,
   detectTerminalImageProtocol,
   DividerDragController,
@@ -73,10 +74,17 @@ export interface ReviewTuiOptions {
   ) => FilePreviewResult;
   /** Optional callback to emit/clear an HD image overlay rect in `grok-pi`. */
   onImageOverlay?: (spec: RemoteTuiImageSpec | undefined) => void;
+  /** Optional syntax highlighter override (defaults to Pi's `highlightCode`). */
+  highlightFile?: (code: string, relPath: string) => string[] | undefined;
   /** Optional env override for deterministic protocol detection in tests. */
   env?: NodeJS.ProcessEnv;
   getRows?: () => number;
 }
+
+const defaultHighlightWithPi = createPiCodeHighlighter();
+
+/** Upper bound on cached highlight buffers, so browsing many files cannot grow it unbounded. */
+const HIGHLIGHT_CACHE_LIMIT = 64;
 
 /** Format collected file comments into a concise, actionable prompt for the agent. */
 export function formatReviewFeedback(comments: readonly ReviewComment[]): string {
@@ -125,6 +133,9 @@ export class ReviewTui implements Component {
   private readonly comments = new Map<string, string>();
   private readonly filePreviewCache = new Map<string, FilePreviewResult>();
   private readonly previewLinesCache = new Map<string, string[]>();
+  private readonly highlightFileFn: (code: string, relPath: string) => string[] | undefined;
+  /** Styled lines keyed by their source text, so the same buffer highlights once. */
+  private readonly highlightCache = new Map<string, string[] | null>();
   private previewTargetKey = "";
 
   // Layout geometry for mouse hit-testing
@@ -154,6 +165,7 @@ export class ReviewTui implements Component {
     this.done = done;
     this.nerdIcons = options.nerdIcons ?? detectNerdFontSupport();
     this.loadPreviewFn = options.loadPreview ?? loadFileOrDirPreview;
+    this.highlightFileFn = options.highlightFile ?? defaultHighlightWithPi;
     this.onImageOverlay = options.onImageOverlay;
     this.imageCap = detectTerminalImageProtocol(options.env);
     this.getRows = options.getRows ?? (() => 28);
@@ -200,6 +212,58 @@ export class ReviewTui implements Component {
   private styleIcon(name: string, isDir: boolean): string {
     const spec = getFileIcon(name, { isDir, expanded: isDir, nerdIcons: this.nerdIcons });
     return spec.color === "default" ? spec.glyph : this.fg(spec.color, spec.glyph);
+  }
+
+  /**
+   * Highlight `lines` as one source buffer and return the styled lines.
+   *
+   * Tabs are expanded first (Pi's highlighter expects real spaces) and the
+   * result is cached by source text, so repeated renders stay free. Returns
+   * `null` when highlighting is unavailable or not line-aligned, so callers
+   * can fall back to plain text.
+   */
+  private highlightLines(relPath: string, lines: readonly string[]): string[] | null {
+    if (lines.length === 0) return null;
+    const code = lines.map((l) => l.replace(/\t/g, "  ")).join("\n");
+    const cached = this.highlightCache.get(code);
+    if (cached !== undefined) return cached;
+    let result: string[] | null = null;
+    try {
+      const highlighted = this.highlightFileFn(code, relPath);
+      if (highlighted && highlighted.length === lines.length) result = highlighted;
+    } catch {
+      result = null;
+    }
+    this.highlightCache.set(code, result);
+    if (this.highlightCache.size > HIGHLIGHT_CACHE_LIMIT) {
+      const oldest = this.highlightCache.keys().next();
+      if (!oldest.done) this.highlightCache.delete(oldest.value);
+    }
+    return result;
+  }
+
+  /**
+   * Highlight diff lines together with their surrounding context.
+   *
+   * A diff carries only the changed hunks, so re-assembling them into one
+   * buffer lets a multi-line string or a block comment still color
+   * correctly. The returned array is aligned with `diffLines`; hunk headers
+   * map to `null`.
+   */
+  private highlightDiffLines(file: ReviewFileChange): (string | null)[] {
+    const codeLines = file.diffLines.filter((dl) => dl.kind !== "hunk");
+    const highlighted = this.highlightLines(
+      file.relPath,
+      codeLines.map((dl) => dl.text),
+    );
+    const out: (string | null)[] = new Array(file.diffLines.length).fill(null);
+    let idx = 0;
+    for (let i = 0; i < file.diffLines.length; i++) {
+      if (file.diffLines[i]!.kind === "hunk") continue;
+      out[i] = highlighted?.[idx] ?? null;
+      idx += 1;
+    }
+    return out;
   }
 
   private syncActiveFiles(): void {
@@ -649,19 +713,25 @@ export class ReviewTui implements Component {
     if (!rendered) {
       rendered = [];
       if (this.previewMode === "diff") {
+        const highlighted = this.highlightDiffLines(file);
+        let codeIdx = 0;
         for (const dl of file.diffLines) {
           const clean = dl.text.replace(/\t/g, "  ");
           if (dl.kind === "hunk") {
             rendered.push(` ${this.fg("accent", clean)}`);
-          } else if (dl.kind === "add") {
+            continue;
+          }
+          const styled = highlighted[codeIdx] ?? clean;
+          codeIdx += 1;
+          if (dl.kind === "add") {
             const num = dl.newLine ? String(dl.newLine).padStart(4, " ") : "    ";
-            rendered.push(` ${this.fg("dim", num)} ${this.fg("success", `+ ${clean}`)}`);
+            rendered.push(` ${this.fg("dim", num)} ${this.fg("success", "+")} ${styled}`);
           } else if (dl.kind === "del") {
             const num = dl.oldLine ? String(dl.oldLine).padStart(4, " ") : "    ";
-            rendered.push(` ${this.fg("dim", num)} ${this.fg("error", `- ${clean}`)}`);
+            rendered.push(` ${this.fg("dim", num)} ${this.fg("error", "-")} ${styled}`);
           } else {
             const num = dl.newLine ? String(dl.newLine).padStart(4, " ") : "    ";
-            rendered.push(` ${this.fg("dim", num)}   ${clean}`);
+            rendered.push(` ${this.fg("dim", num)}   ${styled}`);
           }
         }
       } else {
@@ -674,9 +744,11 @@ export class ReviewTui implements Component {
           this.filePreviewCache.set(file.relPath, prev);
         }
         const gutterW = Math.max(3, String(prev.lines.length).length);
+        const highlighted = this.highlightLines(file.relPath, prev.lines);
         for (let i = 0; i < prev.lines.length; i++) {
           const num = String(i + 1).padStart(gutterW, " ");
-          rendered.push(` ${this.fg("dim", num)} ${this.fg("border", "│")} ${prev.lines[i]!.replace(/\t/g, "  ")}`);
+          const content = highlighted?.[i] ?? prev.lines[i]!.replace(/\t/g, "  ");
+          rendered.push(` ${this.fg("dim", num)} ${this.fg("border", "│")} ${content}`);
         }
       }
       this.previewLinesCache.set(cacheKey, rendered);

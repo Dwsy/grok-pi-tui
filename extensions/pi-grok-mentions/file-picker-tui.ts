@@ -22,6 +22,7 @@ import {
 } from "@earendil-works/pi-tui";
 import {
   computeSplitGeometry,
+  createPiCodeHighlighter,
   detectTerminalImageProtocol,
   DividerDragController,
   fitWidth,
@@ -81,41 +82,6 @@ export interface FilePickerTuiOptions {
   /** Optional env override for deterministic protocol detection in tests. */
   env?: NodeJS.ProcessEnv;
   getRows?: () => number;
-}
-
-type PiHighlighterModule = {
-  getLanguageFromPath?: (filePath: string) => string | undefined;
-  highlightCode?: (code: string, lang?: string) => string[];
-};
-
-let cachedPiHighlighter: PiHighlighterModule | null | undefined;
-
-function loadPiHighlighter(): PiHighlighterModule | null {
-  if (cachedPiHighlighter !== undefined) return cachedPiHighlighter;
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    cachedPiHighlighter = require("@earendil-works/pi-coding-agent") as PiHighlighterModule;
-  } catch {
-    cachedPiHighlighter = null;
-  }
-  return cachedPiHighlighter;
-}
-
-export function createPiCodeHighlighter(
-  mod?: PiHighlighterModule | null,
-): (code: string, relPath: string) => string[] | undefined {
-  return (code: string, relPath: string) => {
-    try {
-      const resolved = mod ?? loadPiHighlighter();
-      if (!resolved?.getLanguageFromPath || !resolved?.highlightCode) return undefined;
-      const lang = resolved.getLanguageFromPath(relPath);
-      if (!lang) return undefined;
-      return resolved.highlightCode(code, lang);
-    } catch {
-      // Pi's global theme may be uninitialized in standalone unit tests.
-      return undefined;
-    }
-  };
 }
 
 const defaultHighlightWithPi = createPiCodeHighlighter();

@@ -1,5 +1,6 @@
 export {
   computeSplitGeometry,
+  createPiCodeHighlighter,
   DividerDragController,
   fitWidth,
   highlightTerms,
@@ -14,6 +15,7 @@ export {
   type ClickRegion,
   type FooterHintSpec,
   type HeaderPillSpec,
+  type PiHighlighterModule,
   type SplitFrameGeometry,
   type SplitOverlayRenderResult,
   type TuiTheme,

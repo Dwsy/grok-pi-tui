@@ -5,6 +5,7 @@ import { describe, expect, test } from "bun:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import {
   computeSplitGeometry,
+  createPiCodeHighlighter,
   detectNerdFontSupport,
   detectTerminalImageProtocol,
   DividerDragController,
@@ -219,5 +220,35 @@ describe("pi-grok-tui-kit shared primitives", () => {
         expect(rustSrc).toContain(`/${file}"`);
       }
     }
+  });
+
+  test("createPiCodeHighlighter resolves the language from the path and delegates to Pi", () => {
+    const calls: Array<{ code: string; lang?: string }> = [];
+    const highlight = createPiCodeHighlighter({
+      getLanguageFromPath: (filePath) => (filePath.endsWith(".ts") ? "typescript" : undefined),
+      highlightCode: (code, lang) => {
+        calls.push({ code, lang });
+        return code.split("\n").map((line) => `<${line}>`);
+      },
+    });
+
+    expect(highlight("const a = 1;", "a.ts")).toEqual(["<const a = 1;>"]);
+    expect(calls).toEqual([{ code: "const a = 1;", lang: "typescript" }]);
+  });
+
+  test("createPiCodeHighlighter returns undefined for unknown languages and failing modules", () => {
+    const unknownLanguage = createPiCodeHighlighter({
+      getLanguageFromPath: () => undefined,
+      highlightCode: () => ["never used"],
+    });
+    expect(unknownLanguage("code", "a.unknown")).toBeUndefined();
+
+    const failing = createPiCodeHighlighter({
+      getLanguageFromPath: () => "typescript",
+      highlightCode: () => {
+        throw new Error("Pi theme is not initialized");
+      },
+    });
+    expect(failing("code", "a.ts")).toBeUndefined();
   });
 });

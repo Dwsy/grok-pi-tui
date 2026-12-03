@@ -26,13 +26,15 @@ async function openReviewOverlay(
   mode: ReviewLaunchMode,
 ): Promise<void> {
   const [
-    { REMOTE_TUI_IMAGE_WIDGET_KEY },
+    { REMOTE_TUI_IMAGE_WIDGET_KEY, createPiCodeHighlighter },
     { aggregateSessionFiles, extractSessionReviewTurns, loadGitWorkingTreeChanges },
     { createReviewTui },
+    piCodingAgent,
   ] = await Promise.all([
     import("../pi-grok-tui-kit/index.ts"),
     import("./review-data.ts"),
     import("./review-tui.ts"),
+    import("@earendil-works/pi-coding-agent").catch(() => null),
   ]);
   const cwd = (ctx as { cwd?: string }).cwd || process.cwd();
   const sessionFile = resolveSessionJsonlPath(ctx);
@@ -80,6 +82,7 @@ async function openReviewOverlay(
             files,
             turns,
             onImageOverlay: isGrokPi ? emitImageOverlay : undefined,
+            highlightFile: createPiCodeHighlighter(piCodingAgent),
             getRows: () => {
               const tRows = (tui as { terminal?: { rows?: number } }).terminal?.rows;
               return typeof tRows === "number" && tRows > 0 ? tRows : 28;

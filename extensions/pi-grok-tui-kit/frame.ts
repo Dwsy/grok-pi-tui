@@ -397,3 +397,50 @@ export function renderSplitOverlayFrame(options: {
 
   return { lines, geometry: g, pillRects, closeRect };
 }
+
+/* ── Syntax highlighting ─────────────────────────────────────────────── */
+
+/**
+ * Pi's highlighter surface, loaded lazily so `jiti` startup stays light and
+ * standalone `bun test` runs keep working when the coding-agent barrel is absent.
+ */
+export interface PiHighlighterModule {
+  getLanguageFromPath?: (filePath: string) => string | undefined;
+  highlightCode?: (code: string, lang?: string) => string[];
+}
+
+let cachedPiHighlighter: PiHighlighterModule | null | undefined;
+
+function loadPiHighlighter(): PiHighlighterModule | null {
+  if (cachedPiHighlighter !== undefined) return cachedPiHighlighter;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    cachedPiHighlighter = require("@earendil-works/pi-coding-agent") as PiHighlighterModule;
+  } catch {
+    cachedPiHighlighter = null;
+  }
+  return cachedPiHighlighter;
+}
+
+/**
+ * Build a `(code, relPath) => string[]` highlighter backed by Pi's `highlightCode`.
+ *
+ * Returns `undefined` when the language is unknown or Pi's theme is not
+ * initialized, so callers fall back to unstyled text.
+ */
+export function createPiCodeHighlighter(
+  mod?: PiHighlighterModule | null,
+): (code: string, relPath: string) => string[] | undefined {
+  return (code: string, relPath: string) => {
+    try {
+      const resolved = mod ?? loadPiHighlighter();
+      if (!resolved?.getLanguageFromPath || !resolved?.highlightCode) return undefined;
+      const lang = resolved.getLanguageFromPath(relPath);
+      if (!lang) return undefined;
+      return resolved.highlightCode(code, lang);
+    } catch {
+      // Pi's global theme may be uninitialized in standalone unit tests.
+      return undefined;
+    }
+  };
+}

@@ -724,7 +724,7 @@ export default function mentions(pi: ExtensionAPI) {
   pi.registerCommand(FILE_PICKER_COMMAND, {
     description: "Open the bordered TS file explorer (Tree + fd + rg + Preview)",
     handler: async (args: string, ctx: ExtensionCommandContext) => {
-      const [{ createFilePickerTui, createPiCodeHighlighter }, { REMOTE_TUI_IMAGE_WIDGET_KEY }, piCodingAgent] =
+      const [{ createFilePickerTui }, { REMOTE_TUI_IMAGE_WIDGET_KEY, createPiCodeHighlighter }, piCodingAgent] =
         await Promise.all([
           import("./file-picker-tui.ts"),
           import("../pi-grok-tui-kit/index.ts"),

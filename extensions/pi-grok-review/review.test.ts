@@ -299,3 +299,105 @@ describe("ReviewTui rendering, simplified keyboard, and mouse interactions", () 
     }
   });
 });
+
+describe("ReviewTui syntax highlighting", () => {
+  function reviewFixture() {
+    const { dir, jsonl } = makeTempSessionFixture();
+    const turns = extractSessionReviewTurns(jsonl, dir);
+    // Keep only the edited source file so the diff preview is the default selection.
+    const files = aggregateSessionFiles(turns).filter((f) => f.relPath === "src/app.ts");
+    return { dir, turns, files };
+  }
+
+  test("highlights diff lines together with their context and caches the result", () => {
+    const { dir, turns, files } = reviewFixture();
+    try {
+      const calls: Array<{ code: string; relPath: string }> = [];
+      const tui = createReviewTui(
+        { requestRender: () => {} },
+        plainTheme,
+        {
+          rootDir: dir,
+          mode: "session",
+          files,
+          turns,
+          nerdIcons: false,
+          getRows: () => 26,
+          highlightFile: (code, relPath) => {
+            calls.push({ code, relPath });
+            return code.split("\n").map((l) => `[HL]${l}`);
+          },
+        },
+        () => {},
+      );
+
+      const plain = tui.render(104).map(stripAnsi).join("\n");
+      expect(plain).toContain("[HL]export const version = 2;");
+      expect(calls.length).toBe(1);
+      expect(calls[0]!.relPath).toBe("src/app.ts");
+      // Removed and added lines are re-assembled into one buffer, so the
+      // highlighter sees the surrounding context too.
+      expect(calls[0]!.code).toContain("export const version = 1;");
+      expect(calls[0]!.code).toContain("export const version = 2;");
+
+      // Re-rendering reuses the cached highlight.
+      tui.render(104);
+      expect(calls.length).toBe(1);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("highlights the whole-file preview", () => {
+    const { dir, turns, files } = reviewFixture();
+    try {
+      const tui = createReviewTui(
+        { requestRender: () => {} },
+        plainTheme,
+        {
+          rootDir: dir,
+          mode: "session",
+          files,
+          turns,
+          nerdIcons: false,
+          getRows: () => 26,
+          highlightFile: (code) => code.split("\n").map((l) => `[HL]${l}`),
+        },
+        () => {},
+      );
+
+      tui.handleInput("\t"); // Diff -> File preview
+      const plain = tui.render(104).map(stripAnsi).join("\n");
+      expect(plain).toContain("[HL]export const version = 2;");
+      expect(plain).toContain("[HL]export const ok = true;");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("falls back to plain text when the highlighter is unavailable", () => {
+    const { dir, turns, files } = reviewFixture();
+    try {
+      const tui = createReviewTui(
+        { requestRender: () => {} },
+        plainTheme,
+        {
+          rootDir: dir,
+          mode: "session",
+          files,
+          turns,
+          nerdIcons: false,
+          getRows: () => 26,
+          highlightFile: () => undefined,
+        },
+        () => {},
+      );
+
+      const plain = tui.render(104).map(stripAnsi).join("\n");
+      expect(plain).toContain("export const version = 2;");
+      expect(plain).not.toContain("[HL]");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
