@@ -199,6 +199,12 @@ pub(crate) fn render_remote_tui_overlay_surface(
     theme: &Theme,
 ) -> Option<Rect> {
     let rect = remote_tui_overlay_rect(area, layout, lines.len())?;
+    // Large overlays dim the surrounding frame like native pickers; small ones leave it readable.
+    let spans_majority = u32::from(rect.width) * 2 > u32::from(area.width)
+        && u32::from(rect.height) * 2 > u32::from(area.height);
+    if spans_majority {
+        crate::render::color::dim_area(buf, area, theme.bg_base, 0.5);
+    }
     let surface = Style::default().bg(theme.bg_base);
     for y in rect.y..rect.bottom() {
         for x in rect.x..rect.right() {
@@ -318,6 +324,121 @@ mod remote_tui_layout_tests {
             remote_tui_inline_rect(Rect::new(2, 10, 70, 3), 3, &frame_lines),
             None
         );
+    }
+
+    fn painted_buf(area: Rect) -> Buffer {
+        let mut buf = Buffer::empty(area);
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_char('x');
+                    cell.set_style(
+                        Style::default()
+                            .fg(Color::Rgb(200, 200, 200))
+                            .bg(Color::Rgb(30, 30, 30))
+                            .add_modifier(Modifier::BOLD),
+                    );
+                }
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn large_overlay_dims_background_but_not_its_own_rect() {
+        let theme = Theme::groknight();
+        let area = Rect::new(0, 0, 80, 24);
+        let layout = RemoteTuiLayout::from_json(&serde_json::json!({
+            "overlay": true,
+            "width": 50,
+            "anchor": "center"
+        }))
+        .expect("valid layout");
+        let mut buf = painted_buf(area);
+        let lines = vec!["frame".to_string(); 14];
+
+        let rect = render_remote_tui_overlay_surface(area, &mut buf, &lines, &layout, &theme)
+            .expect("overlay rect");
+        assert_eq!(rect, Rect::new(15, 5, 50, 14));
+
+        let background = buf.cell((1, 1)).expect("background cell");
+        assert_eq!(background.symbol(), "x", "dim must not erase background glyphs");
+        assert_ne!(
+            background.fg,
+            Color::Rgb(200, 200, 200),
+            "background fg must blend toward bg_base"
+        );
+        assert!(!background.modifier.contains(Modifier::BOLD));
+
+        let frame = buf.cell((rect.x, rect.y)).expect("frame cell");
+        assert_ne!(frame.symbol(), "x", "frame rect must be repainted after dim");
+    }
+
+    #[test]
+    fn small_overlay_leaves_background_untouched() {
+        let theme = Theme::groknight();
+        let area = Rect::new(0, 0, 80, 24);
+        let layout = RemoteTuiLayout::from_json(&serde_json::json!({
+            "overlay": true,
+            "width": 20,
+            "anchor": "center"
+        }))
+        .expect("valid layout");
+        let mut buf = painted_buf(area);
+        let lines = vec!["frame".to_string(); 4];
+
+        render_remote_tui_overlay_surface(area, &mut buf, &lines, &layout, &theme)
+            .expect("overlay rect");
+
+        let background = buf.cell((1, 1)).expect("background cell");
+        assert_eq!(background.symbol(), "x");
+        assert_eq!(background.fg, Color::Rgb(200, 200, 200));
+        assert!(background.modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn wide_but_short_overlay_does_not_dim() {
+        let theme = Theme::groknight();
+        let area = Rect::new(0, 0, 80, 24);
+        let layout = RemoteTuiLayout::from_json(&serde_json::json!({
+            "overlay": true,
+            "width": 60,
+            "anchor": "center"
+        }))
+        .expect("valid layout");
+        let mut buf = painted_buf(area);
+        let lines = vec!["frame".to_string(); 4];
+
+        render_remote_tui_overlay_surface(area, &mut buf, &lines, &layout, &theme)
+            .expect("overlay rect");
+
+        let background = buf.cell((1, 1)).expect("background cell");
+        assert_eq!(background.fg, Color::Rgb(200, 200, 200));
+    }
+
+    #[test]
+    fn inline_frame_does_not_dim_surroundings() {
+        let theme = Theme::groknight();
+        let area = Rect::new(0, 0, 80, 24);
+        let layout = RemoteTuiLayout::from_json(&serde_json::json!({
+            "width": 80,
+            "anchor": "center"
+        }))
+        .expect("valid layout");
+        let mut buf = painted_buf(area);
+
+        assert_eq!(
+            render_remote_tui_overlay_surface(
+                area,
+                &mut buf,
+                &["frame".to_string()],
+                &layout,
+                &theme
+            ),
+            None
+        );
+        let background = buf.cell((1, 1)).expect("background cell");
+        assert_eq!(background.fg, Color::Rgb(200, 200, 200));
     }
 }
 
