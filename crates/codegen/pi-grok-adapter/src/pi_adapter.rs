@@ -1451,16 +1451,19 @@ fn remote_tui_meta_path() -> std::path::PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("pi-grok-remote-tui-active.json"))
 }
 
-/// Persist the latest terminal viewport next to the Remote TUI meta file so
-/// overlays opened after a terminal resize immediately receive live dimensions.
+/// Replace the viewport as a single snapshot for both open and future overlays.
 fn write_remote_tui_viewport(cols: u64, rows: u64) -> Result<()> {
-    let mut path = remote_tui_meta_path().into_os_string();
+    let Some(mut path) = std::env::var_os("PI_GROK_REMOTE_TUI_META") else {
+        return Ok(());
+    };
     path.push(".viewport.json");
-    let viewport_path = std::path::PathBuf::from(path);
-    std::fs::write(
-        &viewport_path,
-        serde_json::to_string(&json!({ "cols": cols, "rows": rows }))?,
-    )?;
+    let viewport_path = PathBuf::from(path);
+    let dir = viewport_path
+        .parent()
+        .ok_or_else(|| anyhow!("Remote TUI viewport has no parent directory"))?;
+    let mut snapshot = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut snapshot, &json!({ "cols": cols, "rows": rows }))?;
+    snapshot.persist(viewport_path)?;
     Ok(())
 }
 

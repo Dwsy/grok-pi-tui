@@ -38,6 +38,7 @@ pub(crate) fn should_create_home_on_authenticated_startup(app: &AppView) -> bool
 }
 
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(16);
+const REMOTE_TUI_SIZE_PROBE_INTERVAL: Duration = Duration::from_millis(100);
 
 /// A resize queues a forced status-line re-run, and the script is told the width the debounced draw recorded.
 const _: () = assert!(
@@ -1272,9 +1273,11 @@ pub(crate) async fn run(
 
     app.pending_startup = Some(pending_startup);
     app.tracing_rx = Some(tracing_handle.rx);
-    // Startup terminal height for the auto-compact derivation; kept fresh by `Event::Resize` from here on 0 (probe failure) never forces compact
-    // 0 (probe failure) never forces compact
-    app.last_known_terminal_rows = crossterm::terminal::size().map(|(_, r)| r).unwrap_or(0);
+    // Seed the compact layout and Pi viewport from the terminal after setup.
+    if let Some((cols, rows)) = current_terminal_size() {
+        app.last_known_terminal_rows = rows;
+        app.sync_remote_tui_viewport(cols, rows);
+    }
     // Leader mode: a live `leader_status_rx` means the pager is connected via a leader
     // The dashboard itself is NOT gated on this flag (it renders local sessions regardless)
     // `leader_mode` only controls whether we additionally poll the leader roster (see the roster-poll arm below)
@@ -2401,6 +2404,8 @@ pub(crate) async fn run(
     schedule_tick(&mut animation_tick_at, &app, tick_interval);
 
     let mut resize_debounce_at: Option<Instant> = None;
+    let mut remote_tui_size_probe = tokio::time::interval(REMOTE_TUI_SIZE_PROBE_INTERVAL);
+    remote_tui_size_probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // Cadences resolved once above (env > auto > 16ms). AppView/Default stays hermetic.
     app.scroll_state.set_redraw_cadence(scroll_cadence);
@@ -2824,7 +2829,20 @@ pub(crate) async fn run(
                 );
             }
 
-            // Biased order: cancellation/quit, writer acks/failures, blocked-writer report, ACP, task/progress results, updates, input, and render/poll timers
+            // An active Pi component must follow the live PTY even if the relay
+            // updates its size without a resize event or a focus notification.
+            _ = remote_tui_size_probe.tick(), if app.external_agent && app.external_ui.remote_tui_id.is_some() => {
+                if let Some((cols, rows)) = current_terminal_size()
+                    && app.sync_remote_tui_viewport(cols, rows)
+                {
+                    app.queue_status_line_resize();
+                    resize_debounce_at = None;
+                    presenter.request(false);
+                    schedule_tick(&mut animation_tick_at, &app, tick_interval);
+                }
+            }
+
+            // Biased order: cancellation/quit, writer acks/failures, active viewport probe, ACP, task/progress results, updates, input, and render/poll timers
             // All of them precede the deliberately-last voice STT arm (see its note below)
 
             // Without the gate, buffered wheel/key events sat in input_rx until the stream went quiet
@@ -3894,6 +3912,12 @@ fn normalize_input_event(
     }
 }
 
+fn current_terminal_size() -> Option<(u16, u16)> {
+    crossterm::terminal::size()
+        .ok()
+        .filter(|&(cols, rows)| cols > 0 && rows > 0)
+}
+
 /// Process a terminal event, then drain any buffered events before returning.
 /// Without draining, each event triggers a separate `draw()` call.
 /// Before processing, [`coalesce_rapid_keys`] fixes paste on terminals without bracketed paste (e.g. Windows PowerShell).
@@ -3951,9 +3975,31 @@ async fn drain_and_process(
     }
     let coalesced = csi_filter.filter(coalesced);
     let coalesced = x10_filter.filter(coalesced);
+    // Focus and input can reach us before a resize, and several queued
+    // resize events can describe a size the terminal has already left.
+    let live_size = if app.external_agent {
+        current_terminal_size()
+    } else {
+        None
+    };
+    if let Some((cols, rows)) = live_size
+        && app.sync_remote_tui_viewport(cols, rows)
+    {
+        app.queue_status_line_resize();
+        needs_draw = true;
+        had_resize = true;
+    }
+
     let coalesced = coalesced
         .into_iter()
-        .map(|event| normalize_input_event(event, live_input_started_at))
+        .map(|mut event| {
+            if matches!(event.event, Event::Resize(_, _))
+                && let Some((cols, rows)) = live_size
+            {
+                event.event = Event::Resize(cols, rows);
+            }
+            normalize_input_event(event, live_input_started_at)
+        })
         .collect::<Vec<_>>();
 
     let mut handled: u32 = 0;
@@ -4814,6 +4860,33 @@ mod tests {
     use super::*;
     use crate::render::draw::WriterSync;
     use crossterm::event::{KeyEvent, KeyEventState};
+
+    #[test]
+    fn pi_viewport_tracks_valid_size_changes_between_and_during_overlays() {
+        use crate::app::actions::Effect;
+
+        let mut app = crate::app::app_view::tests::test_app();
+        app.external_agent = true;
+        let _ = app.handle_input(&Event::Resize(120, 40));
+        assert!(matches!(
+            app.pending_effects.as_slice(),
+            [Effect::RemoteTuiResize { cols: 120, rows: 40 }]
+        ));
+        app.pending_effects.clear();
+
+        app.external_ui.remote_tui_id = Some("custom".into());
+        let _ = app.handle_input(&Event::Resize(120, 40));
+        let _ = app.handle_input(&Event::Resize(0, 0));
+        assert!(app.pending_effects.is_empty());
+        assert_eq!(app.last_known_terminal_rows, 40);
+
+        assert!(app.sync_remote_tui_viewport(120, 28));
+        assert_eq!(app.last_known_terminal_rows, 28);
+        assert!(matches!(
+            app.pending_effects.as_slice(),
+            [Effect::RemoteTuiResize { cols: 120, rows: 28 }]
+        ));
+    }
 
     #[test]
     fn typeahead_classification_keeps_text_drops_noise_and_control() {

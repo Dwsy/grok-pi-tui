@@ -132,6 +132,8 @@ pub struct ExternalUiState {
     pub widgets: std::collections::BTreeMap<String, ExternalWidget>,
     /// Layout metadata for the active `ctx.ui.custom(..., { overlay: true })`.
     pub remote_tui_layout: Option<RemoteTuiLayout>,
+    /// Last terminal dimensions queued for Pi, including between overlays.
+    remote_tui_viewport: Option<(u16, u16)>,
     /// Optional HD image preview overlay anchored inside the active Remote TUI frame.
     pub remote_tui_image: Option<RemoteTuiImageOverlay>,
     pub pending_toasts: std::collections::VecDeque<String>,
@@ -1228,7 +1230,7 @@ pub struct AppView {
     pub tip_seen_counts: std::collections::HashMap<&'static str, u32>,
     /// Session-wide: /copy or /export ran. Suppresses the export-copy tip on every view.
     pub export_copy_slash_used: bool,
-    /// Terminal height (rows) from startup / the last `Event::Resize`.
+    /// Last observed terminal height (rows).
     /// Feeds the auto-compact derivation (`views::agent::effective_compact`).
     /// 0 means unknown (never forces compact).
     pub last_known_terminal_rows: u16,
@@ -3515,6 +3517,32 @@ impl AppView {
             agent.prompt.set_compact(derived);
         }
     }
+    fn note_terminal_resize(&mut self, rows: u16) {
+        for agent in self.agents.values_mut() {
+            agent.note_terminal_resize();
+            for child in agent.subagent_views.values_mut() {
+                child.note_terminal_resize();
+            }
+        }
+        self.last_known_terminal_rows = rows;
+        self.apply_effective_compact();
+    }
+
+    pub(super) fn sync_remote_tui_viewport(&mut self, cols: u16, rows: u16) -> bool {
+        if !self.external_agent
+            || cols == 0
+            || rows == 0
+            || self.external_ui.remote_tui_viewport == Some((cols, rows))
+        {
+            return false;
+        }
+        self.external_ui.remote_tui_viewport = Some((cols, rows));
+        self.note_terminal_resize(rows);
+        self.pending_effects
+            .push(crate::app::actions::Effect::RemoteTuiResize { cols, rows });
+        true
+    }
+
     /// Viewport height (rows) of the surface a scroll would move.
     /// That is the active agent's (or its fullscreen subagent's) scrollback pane, as measured at the last draw.
     /// 0 means unknown (welcome/dashboard views), which keeps the trackpad per-flush cap at its floor.
@@ -3693,6 +3721,12 @@ impl AppView {
         );
         let normalized = self.keyboard_normalizer.rescue(ev);
         let ev: &Event = &normalized;
+        if let Event::Resize(cols, rows) = ev
+            && (!self.external_agent || (*cols > 0 && *rows > 0))
+            && !self.sync_remote_tui_viewport(*cols, *rows)
+        {
+            self.note_terminal_resize(*rows);
+        }
         let key_event = match ev {
             Event::Key(k) if k.kind != KeyEventKind::Release => Some(k),
             _ => None,
@@ -3838,24 +3872,6 @@ impl AppView {
             // composer. Resize/focus events still reach the normal host path.
             if matches!(ev, Event::Key(_) | Event::Paste(_)) {
                 return InputOutcome::Changed;
-            }
-        }
-        if let Event::Resize(cols, rows) = ev {
-            for agent in self.agents.values_mut() {
-                agent.note_terminal_resize();
-                for child in agent.subagent_views.values_mut() {
-                    child.note_terminal_resize();
-                }
-            }
-            self.last_known_terminal_rows = *rows;
-            self.apply_effective_compact();
-            if self.external_agent && *cols > 0 && *rows > 0 {
-                self.pending_effects
-                    .push(crate::app::actions::Effect::RemoteTuiResize {
-                        id: self.external_ui.remote_tui_id.clone(),
-                        cols: *cols,
-                        rows: *rows,
-                    });
             }
         }
         if let Some(key) = key_event

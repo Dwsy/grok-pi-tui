@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, expect, mock, test } from "bun:test";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TuiMouseEvent } from "@earendil-works/pi-tui";
-import { metaPath } from "./transport.ts";
+import { metaPath, viewportPath } from "./transport.ts";
 
 import { piTuiMock } from "./test-fixtures.ts";
 
@@ -392,6 +392,64 @@ test("custom host keeps Pi custom inline by default", async () => {
     if (previousWidth === undefined) delete process.env.PI_GROK_REMOTE_TUI_WIDTH;
     else process.env.PI_GROK_REMOTE_TUI_WIDTH = previousWidth;
   }
+});
+
+test("an open custom host follows viewport replacements without any key events", async () => {
+  const path = viewportPath();
+  const previousWidth = process.env.PI_GROK_REMOTE_TUI_WIDTH;
+  const previousRows = process.env.PI_GROK_REMOTE_TUI_ROWS;
+  function resize(cols: number, rows: number) {
+    writeFileSync(`${path}.tmp`, JSON.stringify({ cols, rows }));
+    renameSync(`${path}.tmp`, path);
+  }
+  let frame: string | undefined;
+  const ui = {
+    custom: async (..._args: unknown[]) => undefined,
+    setWidget(key: string, lines?: string[]) {
+      if (key === "remote_tui") frame = lines?.[0];
+    },
+  };
+  installCustomPatch(ui);
+
+  async function expectFrame(expected: string) {
+    for (let attempt = 0; attempt < 100 && frame !== expected; attempt++) {
+      await Bun.sleep(10);
+    }
+    expect(frame).toBe(expected);
+  }
+
+  let finish: ((result: unknown) => void) | undefined;
+  resize(120, 40);
+  const result = ui.custom(
+    (tui: { terminal: { columns: number; rows: number } }, _theme: unknown, _kb: unknown, done: typeof finish) => {
+      finish = done;
+      let cached: string | undefined;
+      return {
+        invalidate() { cached = undefined; },
+        render(width: number) {
+          return [cached ??= `${width} / ${tui.terminal.columns}x${tui.terminal.rows}`];
+        },
+      };
+    },
+    { overlay: true, overlayOptions: { width: "50%" } },
+  );
+
+  try {
+    await expectFrame("60 / 120x40");
+    resize(80, 25);
+    resize(152, 51);
+    await expectFrame("76 / 152x51");
+    resize(152, 34);
+    await expectFrame("76 / 152x34");
+  } finally {
+    finish?.(undefined);
+    rmSync(path, { force: true });
+    if (previousWidth === undefined) delete process.env.PI_GROK_REMOTE_TUI_WIDTH;
+    else process.env.PI_GROK_REMOTE_TUI_WIDTH = previousWidth;
+    if (previousRows === undefined) delete process.env.PI_GROK_REMOTE_TUI_ROWS;
+    else process.env.PI_GROK_REMOTE_TUI_ROWS = previousRows;
+  }
+  await result;
 });
 
 test("custom host resolves Pi hardware and fake cursor markers in projected frames", async () => {

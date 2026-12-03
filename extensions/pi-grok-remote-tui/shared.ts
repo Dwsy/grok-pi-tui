@@ -38,16 +38,12 @@ export type RemoteTuiDemoUi = {
 
 export type ActiveHost = {
   id: string;
-  component: ComponentLike;
   closed: boolean;
-  width: number;
   keysPath: string;
   watcher: FSWatcher | null;
   keyOffset: number;
   keyBuffer: Buffer;
   close: (result: unknown) => void;
-  pushFrame: () => void;
   handleInput: (data: string) => void;
   handleMouse: (event: TuiMouseEvent) => void;
-  handleResize: (cols: number, rows: number) => void;
 };

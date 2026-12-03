@@ -8,9 +8,8 @@
 
 import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync, watch } from "node:fs";
-import { tmpdir } from "node:os";
 import { performance } from "node:perf_hooks";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   CURSOR_MARKER,
   isKeyRelease,
@@ -23,7 +22,14 @@ import {
 } from "@earendil-works/pi-tui";
 import { ensurePiTheme, shouldInstallRemoteHost } from "./env.ts";
 import { resolveRemoteTuiLayout, resolveViewport } from "./layout.ts";
-import { drainKeys, ensureKeyFile, publishRemoteTuiLayout, writeMeta } from "./transport.ts";
+import {
+  drainKeys,
+  ensureKeyFile,
+  publishRemoteTuiLayout,
+  readLatestViewport,
+  viewportPath,
+  writeMeta,
+} from "./transport.ts";
 import type { ActiveHost, ComponentLike, RemoteTuiDemoUi, RemoteTuiLayout } from "./shared.ts";
 import { SESSION_WIDGET_KEY, WIDGET_KEY } from "./shared.ts";
 
@@ -150,13 +156,17 @@ export function installCustomPatch(ui: PatchableUi): void {
 
     const id = randomUUID();
     const initialViewport = resolveViewport(_options);
-    const width = initialViewport.width;
-    let terminalWidth = initialViewport.terminalWidth;
-    let terminalRows = initialViewport.rows;
-    const layout = initialViewport.layout;
-    let baseLayout: RemoteTuiLayout = layout;
-    publishRemoteTuiLayout(ui, layout);
-    const keysPath = join(tmpdir(), `pi-grok-remote-tui-keys-${id}.jsonl`);
+    const terminal = { columns: initialViewport.terminalWidth, rows: initialViewport.rows };
+    const updateSizeEnv = () => {
+      process.env.PI_GROK_REMOTE_TUI_WIDTH = String(terminal.columns);
+      process.env.PI_GROK_REMOTE_TUI_ROWS = String(terminal.rows);
+    };
+    let baseLayout = initialViewport.layout;
+    publishRemoteTuiLayout(ui, baseLayout);
+    const viewportFile = viewportPath();
+    const directory = dirname(viewportFile);
+    const keysFile = `pi-grok-remote-tui-keys-${id}.jsonl`;
+    const keysPath = join(directory, keysFile);
     ensureKeyFile(keysPath);
     writeMeta({ id, keysPath });
     // Claim input before an asynchronous factory can leave a visible/loading UI
@@ -174,7 +184,7 @@ export function installCustomPatch(ui: PatchableUi): void {
         focused = next;
         if (next && "focused" in next) (next as Component & { focused: boolean }).focused = true;
       };
-      let frameWidth = width;
+      let frameWidth = initialViewport.width;
       let mouseCapture: MouseDispatchTarget | undefined;
       let mousePressTarget: MouseDispatchTarget | undefined;
       let mousePressPoint: { x: number; y: number } | undefined;
@@ -195,7 +205,6 @@ export function installCustomPatch(ui: PatchableUi): void {
 
       const setLayout = (next: RemoteTuiLayout) => {
         frameWidth = next.width;
-        host.width = next.width;
         publishRemoteTuiLayout(ui, next);
       };
 
@@ -392,37 +401,37 @@ export function installCustomPatch(ui: PatchableUi): void {
         }
       };
 
-      const handleResize = (cols: number, rows: number) => {
+      const syncViewport = () => {
         if (closed) return;
-        const nextCols = Math.max(1, Math.floor(cols));
-        const nextRows = Math.max(1, Math.floor(rows));
-        if (nextCols === terminalWidth && nextRows === terminalRows) return;
-        terminalWidth = nextCols;
-        terminalRows = nextRows;
-        tuiStub.terminal.columns = nextCols;
-        tuiStub.terminal.rows = nextRows;
-        process.env.PI_GROK_REMOTE_TUI_WIDTH = String(nextCols);
-        process.env.PI_GROK_REMOTE_TUI_ROWS = String(nextRows);
+        const viewport = readLatestViewport(viewportFile);
+        if (!viewport || (viewport.cols === terminal.columns && viewport.rows === terminal.rows)) {
+          return;
+        }
+        terminal.columns = viewport.cols;
+        terminal.rows = viewport.rows;
+        updateSizeEnv();
+        const root = previousComponent ?? component;
         baseLayout = resolveRemoteTuiLayout(
           _options,
-          nextCols,
-          (component as (ComponentLike & { width?: unknown }) | undefined)?.width,
+          terminal.columns,
+          root && "width" in root ? root.width : undefined,
         );
-        if (previousComponent) {
-          setLayout(resolveRemoteTuiLayout({ overlay: true }, nextCols));
-        } else {
-          setLayout(baseLayout);
-        }
-        try {
-          component?.invalidate?.();
-        } catch {
-          /* ignore */
+        const layout = previousComponent
+          ? resolveRemoteTuiLayout({ overlay: true }, terminal.columns)
+          : baseLayout;
+        setLayout(layout);
+        for (const target of [previousComponent, component]) {
+          try {
+            target?.invalidate?.();
+          } catch {
+            /* ignore */
+          }
         }
         pushFrame();
       };
 
       const tuiStub = {
-        terminal: { columns: terminalWidth, rows: terminalRows },
+        terminal,
         requestRender: () => {
           process.nextTick(() => {
             if (!closed) pushFrame();
@@ -436,7 +445,7 @@ export function installCustomPatch(ui: PatchableUi): void {
             previousComponent = component;
             previousFocus = focused;
           }
-          setLayout(resolveRemoteTuiLayout({ overlay: true }, terminalWidth));
+          setLayout(resolveRemoteTuiLayout({ overlay: true }, terminal.columns));
           component = overlay as ComponentLike;
           setFocus(overlay);
           pushFrame();
@@ -483,18 +492,14 @@ export function installCustomPatch(ui: PatchableUi): void {
 
       const host: ActiveHost = {
         id,
-        component: undefined as unknown as ComponentLike,
         closed: false,
-        width,
         keysPath,
         watcher: null,
         keyOffset: 0,
         keyBuffer: Buffer.alloc(0),
         close,
-        pushFrame,
         handleInput,
         handleMouse,
-        handleResize,
       };
       active = host;
 
@@ -538,28 +543,35 @@ export function installCustomPatch(ui: PatchableUi): void {
       );
       setKeybindings(keybindings);
 
+      const drain = () => {
+        syncViewport();
+        drainKeys(host);
+      };
+      const viewportName = basename(viewportFile);
       try {
-        host.watcher = watch(keysPath, () => drainKeys(host));
+        // Watch the directory so an atomic viewport replacement keeps notifying us.
+        host.watcher = watch(directory, (_event, filename) => {
+          if (filename === viewportName) syncViewport();
+          else if (filename === keysFile || filename === null) drain();
+        });
+        host.watcher.on("error", () => host.watcher?.close());
       } catch {
-        // The periodic drain below also supports platforms without fs.watch.
+        // The periodic drain also covers platforms without fs.watch.
       }
-      // Watch notifications may coalesce a burst before its final write; do not
-      // leave its tail unread until the next physical keypress.
-      pollTimer = setInterval(() => drainKeys(host), 50);
+      pollTimer = setInterval(drain, 50);
 
       // Prefer Pi theme when available (OAuthSelector/LoginDialog touch it).
       // Fall back to themeStub for unit tests / non-Pi argv hosts.
       void ensurePiTheme()
         .catch(() => undefined)
-        .then(() =>
-          (factory as (tui: unknown, theme: unknown, kb: unknown, done: (r: unknown) => void) => unknown)(
-            tuiStub,
-            themeStub,
-            keybindings,
-            close,
-          ),
-        )
+        .then(() => {
+          syncViewport();
+          if (closed) return;
+          updateSizeEnv();
+          return factory(tuiStub, themeStub, keybindings, close);
+        })
         .then((created) => {
+          syncViewport();
           if (closed) {
             try {
               (created as ComponentLike)?.dispose?.();
@@ -569,17 +581,16 @@ export function installCustomPatch(ui: PatchableUi): void {
             return;
           }
           component = created as ComponentLike;
-          host.component = component;
           setFocus(focused ?? component);
           baseLayout = resolveRemoteTuiLayout(
             _options,
-            terminalWidth,
-            (component as ComponentLike & { width?: unknown }).width,
+            terminal.columns,
+            "width" in component ? component.width : undefined,
           );
           setLayout(baseLayout);
           pushFrame();
           for (const data of pendingInputs.splice(0)) handleInput(data);
-          drainKeys(host);
+          drain();
         })
         .catch((error) => {
           if (closed) return;

@@ -1336,20 +1336,14 @@ async fn run(mut args: Args) -> Result<()> {
             },
         ));
     }
-    if remote_tui_enabled {
+    if let Some(extension) = &remote_tui_extension {
         // The compatibility facade is safe only while this host can service
         // custom component requests.
         env.push(("PI_GROK_REMOTE_TUI".to_string(), "1".to_string()));
         env.push(("PI_GROK_EXTENSION_TUI_COMPAT".to_string(), "1".to_string()));
-        let remote_meta = remote_tui_extension
-            .as_ref()
-            .expect("remote TUI enabled")
-            .source_path()
-            .with_file_name("active.json")
-            .to_string_lossy()
-            .into_owned();
+        let remote_meta = extension.meta_path().to_string_lossy().into_owned();
         env.push(("PI_GROK_REMOTE_TUI_META".to_string(), remote_meta.clone()));
-        // Same instance-specific transport for the adapter and its Pi child.
+        // The cached source is shared. Each Pager and Pi child share their own transport.
         unsafe { std::env::set_var("PI_GROK_REMOTE_TUI_META", remote_meta) };
         // Pi RPC child has no real TTY; pass host size so Remote TUI is full-width
         // like interactive Pi (not a fixed 72-col probe box).
@@ -1375,6 +1369,9 @@ async fn run(mut args: Args) -> Result<()> {
                 std::env::set_var("PI_GROK_SHORTCUT_KEYS", &keys);
             }
         }
+    } else {
+        // A nested grok-pi invocation can inherit its parent's transport path.
+        unsafe { std::env::remove_var("PI_GROK_REMOTE_TUI_META") };
     }
     // Tree file rollback checkpoint extension env.
     if let Some(extension) = plan_mode_extension.as_ref() {
@@ -1682,11 +1679,13 @@ async fn attach_pi_backend(
             if let xai_acp_lib::AcpAgentMessage::ExtNotification(args) = &message
                 && matches!(
                     args.request.method.as_ref(),
-                    "pi/ui/remote_tui/input" | "pi/ui/remote_tui/mouse" | "pi/ui/remote_tui/cancel"
+                    "pi/ui/remote_tui/input"
+                        | "pi/ui/remote_tui/mouse"
+                        | "pi/ui/remote_tui/cancel"
+                        | "pi/ui/remote_tui/resize"
                 )
             {
-                // Remote TUI input notifications are ordered, short synchronous
-                // keyfile writes. Do not schedule each event independently.
+                // Keep Remote TUI input and viewport writes in Pager order.
                 if let xai_acp_lib::AcpAgentMessage::ExtNotification(args) = message {
                     let result = agent_client_protocol::Agent::ext_notification(
                         route_adapter.as_ref(),

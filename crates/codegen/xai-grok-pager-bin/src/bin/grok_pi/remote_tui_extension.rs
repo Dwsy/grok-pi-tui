@@ -1,15 +1,20 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
+use tempfile::TempDir;
 
-/// Materialized Remote TUI extension bundle in a content-addressed cache
-/// directory so `jiti`'s `fsCache` hits across launches.
+/// Cached extension source and the private transport directory for one launch.
 pub(super) struct RemoteTuiExtension {
     source_path: PathBuf,
+    transport_dir: TempDir,
 }
 
 impl RemoteTuiExtension {
     pub(super) fn source_path(&self) -> &Path {
         &self.source_path
+    }
+
+    pub(super) fn meta_path(&self) -> PathBuf {
+        self.transport_dir.path().join("active.json")
     }
 }
 
@@ -61,8 +66,13 @@ pub(super) fn write_remote_tui_extension() -> Result<RemoteTuiExtension> {
             ),
         ],
     )?;
+    let transport_dir = tempfile::Builder::new()
+        .prefix("pi-grok-remote-tui-")
+        .tempdir()
+        .context("create Pi Remote TUI transport directory")?;
     Ok(RemoteTuiExtension {
         source_path: root.join("index.ts"),
+        transport_dir,
     })
 }
 
@@ -103,7 +113,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_tui_extension_materializes_every_module_of_the_entry_closure() {
+    fn remote_tui_launches_share_the_complete_bundle_and_own_their_transport() {
         let (extension, bundle) = write_bundle();
         // Entry registers the session_start hook and /remote-tui command.
         assert!(bundle.index.contains("session_start"));
@@ -147,5 +157,15 @@ mod tests {
                 .and_then(|value| value.to_str()),
             Some("ts")
         );
+        let second = write_remote_tui_extension().unwrap();
+        assert_eq!(extension.source_path(), second.source_path());
+        let first_meta = extension.meta_path();
+        let second_meta = second.meta_path();
+        assert_ne!(first_meta, second_meta);
+        std::fs::write(&first_meta, b"first").unwrap();
+        std::fs::write(&second_meta, b"second").unwrap();
+        drop(extension);
+        assert!(!first_meta.exists());
+        assert_eq!(std::fs::read(second_meta).unwrap().as_slice(), b"second");
     }
 }

@@ -42,15 +42,18 @@ export function viewportPath(): string {
   return `${metaPath()}.viewport.json`;
 }
 
-export function readLatestViewport(): { cols: number; rows: number } | undefined {
+export function readLatestViewport(path = viewportPath()): { cols: number; rows: number } | undefined {
   try {
-    const path = viewportPath();
-    if (!existsSync(path)) return undefined;
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as { cols?: unknown; rows?: unknown };
-    const cols = Number(parsed?.cols);
-    const rows = Number(parsed?.rows);
-    if (Number.isFinite(cols) && cols > 0 && Number.isFinite(rows) && rows > 0) {
-      return { cols: Math.floor(cols), rows: Math.floor(rows) };
+    const viewport: unknown = JSON.parse(readFileSync(path, "utf8"));
+    if (!viewport || typeof viewport !== "object" || !("cols" in viewport) || !("rows" in viewport)) {
+      return undefined;
+    }
+    const { cols, rows } = viewport;
+    if (
+      typeof cols === "number" && Number.isSafeInteger(cols) && cols > 0 &&
+      typeof rows === "number" && Number.isSafeInteger(rows) && rows > 0
+    ) {
+      return { cols, rows };
     }
   } catch {
     /* ignore */
@@ -119,8 +122,6 @@ export function drainKeys(host: ActiveHost): void {
       op?: string;
       data?: string;
       event?: unknown;
-      cols?: number;
-      rows?: number;
     }> = [];
     for (const line of chunk.subarray(0, end).toString("utf8").split("\n")) {
       const trimmed = line.trim();
@@ -165,20 +166,6 @@ export function drainKeys(host: ActiveHost): void {
       if (msg.op === "cancel") {
         host.close(undefined);
         return;
-      }
-      if (msg.op === "resize") {
-        while (index + 1 < messages.length) {
-          const next = messages[index + 1];
-          if (!next || next.id !== msg.id || next.op !== "resize") break;
-          msg = next;
-          index++;
-        }
-        const cols = Number(msg.cols);
-        const rows = Number(msg.rows);
-        if (Number.isFinite(cols) && cols > 0 && Number.isFinite(rows) && rows > 0) {
-          host.handleResize(Math.floor(cols), Math.floor(rows));
-        }
-        continue;
       }
       if (msg.op === "input" && typeof msg.data === "string") {
         host.handleInput(msg.data);
