@@ -184,6 +184,8 @@ fn render_diff_hunks_core(
 ) -> Vec<DiffLineOutput> {
     let syntect = get_syntect();
     let mut lines = Vec::new();
+    let layout = gutter_layout(gutter_line_number_max(hunks), config);
+    let indent_width = if config.indent { INDENT.len() } else { 0 };
 
     for (i, hunk) in hunks.iter().enumerate() {
         if i > 0 && !lines.is_empty() && !config.hunk_separator.is_empty() {
@@ -207,8 +209,6 @@ fn render_diff_hunks_core(
         if hunk.is_empty() {
             continue;
         }
-        let layout = gutter_layout(hunk, config);
-        let indent_width = if config.indent { INDENT.len() } else { 0 };
         let content_width = (width as usize).saturating_sub(layout.total);
         // A diff interleaves two file versions; give each side its own highlighter so a multi-line construct can't leak across sides
         // Equal lines render on the new side and advance both
@@ -567,7 +567,20 @@ fn project_styles_onto_wrap_segments(
     Some(rows)
 }
 
-/// Gutter layout computed from a hunk and config.
+/// Highest line number per side across all hunks of one block, as `(old, new)`.
+fn gutter_line_number_max(hunks: &[DiffHunk]) -> (usize, usize) {
+    let mut max_old = 1usize;
+    let mut max_new = 1usize;
+    for hunk in hunks {
+        for line in hunk {
+            max_old = max_old.max(line.lo.max(1));
+            max_new = max_new.max(line.ln.max(1));
+        }
+    }
+    (max_old, max_new)
+}
+
+/// Gutter layout computed from the block-wide line-number widths and config.
 struct GutterLayout {
     /// Width of old-file column (0 in single mode).
     width_old: usize,
@@ -579,15 +592,11 @@ struct GutterLayout {
     dual: bool,
 }
 
-/// Calculate gutter layout for a hunk.
-fn gutter_layout(hunk: &DiffHunk, config: &DiffRenderConfig) -> GutterLayout {
-    let mut max_old = 1usize;
-    let mut max_new = 1usize;
-
-    for line in hunk {
-        max_old = max_old.max(line.lo.max(1));
-        max_new = max_new.max(line.ln.max(1));
-    }
+/// Calculate gutter layout for the given line-number widths.
+/// `widths` spans every hunk of the block: a per-hunk width would shift the content column between hunks of
+/// one card (e.g. `Edit ×2` whose first region is at line 6 and its second at line 201).
+fn gutter_layout(widths: (usize, usize), config: &DiffRenderConfig) -> GutterLayout {
+    let (max_old, max_new) = widths;
 
     let indent_width = if config.indent { INDENT.len() } else { 0 };
 
@@ -1588,7 +1597,7 @@ mod tests {
     fn test_gutter_layout_single() {
         let hunk = make_hunk();
         let config = DiffRenderConfig::default();
-        let layout = gutter_layout(&hunk, &config);
+        let layout = gutter_layout(gutter_line_number_max(&hunk), &config);
         assert!(!layout.dual);
         assert_eq!(layout.width_new, 2);
     }
@@ -1600,10 +1609,45 @@ mod tests {
             dual_line_numbers: true,
             ..Default::default()
         };
-        let layout = gutter_layout(&hunk, &config);
+        let layout = gutter_layout(gutter_line_number_max(&hunk), &config);
         assert!(layout.dual);
         assert_eq!(layout.width_old, 2);
         assert_eq!(layout.width_new, 2);
+    }
+
+    /// One card can hold several regions (`Edit ×2`); the gutter width must come from the whole block, or a
+    /// 3-digit second region shifts every following content column right of the first region.
+    #[test]
+    fn multi_hunk_gutter_width_is_block_wide() {
+        let mk = |ln: usize| {
+            vec![DiffLine {
+                text: format!("line{ln}\n"),
+                lo: ln,
+                ln,
+                tag: ChangeTag::Equal,
+            }]
+        };
+        let theme = Theme::current();
+        let config = DiffRenderConfig::default();
+        let path = Path::new("test.txt");
+        let outputs =
+            render_diff_hunks_highlighted(&[mk(6), mk(201)], path, &theme, 80, &config);
+
+        let gutters: Vec<String> = outputs
+            .iter()
+            .filter(|output| !output.is_separator)
+            .map(|output| {
+                output
+                    .line
+                    .spans
+                    .iter()
+                    .take(output.gutter_span_count)
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect();
+
+        assert_eq!(gutters, vec!["    6  ".to_string(), "  201  ".to_string()]);
     }
 
     use crate::render::tool_paths::ToolPathSurface;

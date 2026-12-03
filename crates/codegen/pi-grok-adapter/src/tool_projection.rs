@@ -292,14 +292,105 @@ fn parse_patch_range_start(range: &str) -> Option<usize> {
 }
 
 fn find_edit_line_numbers(hunks: &[PatchHunk], old_text: &str) -> Option<EditLineNumbers> {
+    let normalized = old_text.replace("\r\n", "\n").replace('\r', "\n");
+    let needle: Vec<&str> = normalized.lines().collect();
+    if needle.iter().all(|line| line.trim().is_empty()) {
+        return None;
+    }
     for hunk in hunks {
-        let Some((line_index, old_line)) = find_hunk_line(hunk, old_text, false) else {
+        let Some(anchor) = anchor_in_hunk(hunk, &normalized, &needle) else {
             continue;
         };
-        let new_line = hunk_new_line_for_old_position(hunk, line_index)?;
+        let Some(old_line) = anchor.row_old_line.checked_sub(anchor.skipped_lines) else {
+            continue;
+        };
+        let Some(new_line) = hunk_new_line_for_anchor(hunk, anchor, old_line) else {
+            continue;
+        };
         return Some(EditLineNumbers { old_line, new_line });
     }
     None
+}
+
+/// Where a replacement starts inside a hunk's old side.
+#[derive(Clone, Copy)]
+struct HunkAnchor {
+    /// Hunk row index the match landed on.
+    row_index: usize,
+    /// Old-side number of that row.
+    row_old_line: usize,
+    /// Replacement lines above the matched row that the patch window does not show.
+    skipped_lines: usize,
+}
+
+/// Locate a replacement in a hunk's old side.
+///
+/// Pi allows a replacement to be a whole block or a mid-line fragment, so an exact block/substring match is tried
+/// first. When the replacement is longer than the patch's ±context window only part of it is shown, so a
+/// line-aligned run fallback anchors it by the shown lines instead of falling back to line 1 — which is what
+/// rendered an edit at line 329 as lines 6..16.
+fn anchor_in_hunk(hunk: &PatchHunk, needle: &str, needle_lines: &[&str]) -> Option<HunkAnchor> {
+    let rows = hunk_old_rows(hunk);
+    if rows.is_empty() {
+        return None;
+    }
+
+    let mut text = String::new();
+    let mut offsets = Vec::with_capacity(rows.len());
+    for (row_index, old_line, row_text) in &rows {
+        offsets.push((text.len(), *row_index, *old_line));
+        text.push_str(row_text);
+        text.push('\n');
+    }
+    if let Some(offset) = text.find(needle.trim_end_matches('\n'))
+        && let Some((_, row_index, row_old_line)) = offsets
+            .iter()
+            .take_while(|(start, _, _)| *start <= offset)
+            .last()
+    {
+        return Some(HunkAnchor {
+            row_index: *row_index,
+            row_old_line: *row_old_line,
+            skipped_lines: 0,
+        });
+    }
+
+    let (skipped_lines, row_start, _) = longest_shared_run(needle_lines, &rows)?;
+    let (row_index, row_old_line, _) = rows[row_start];
+    Some(HunkAnchor {
+        row_index,
+        row_old_line,
+        skipped_lines,
+    })
+}
+
+/// New-side number for the start of a replacement anchored at `old_line`.
+///
+/// When the anchor is the matched row itself, the existing row-number walk applies. When the replacement starts
+/// above the shown window, the skipped lines are unchanged context, so the hunk's old→new delta carries it.
+fn hunk_new_line_for_anchor(hunk: &PatchHunk, anchor: HunkAnchor, old_line: usize) -> Option<usize> {
+    if anchor.skipped_lines == 0 {
+        return hunk_new_line_for_old_position(hunk, anchor.row_index);
+    }
+    let delta = hunk.lines.iter().find_map(|line| match (line.old_line, line.new_line) {
+        (Some(old), Some(new)) => Some(new as isize - old as isize),
+        _ => None,
+    })?;
+    usize::try_from(old_line as isize + delta)
+        .ok()
+        .filter(|line| *line > 0)
+}
+
+/// Old-side rows of a hunk as `(row index, line number, text)`.
+fn hunk_old_rows(hunk: &PatchHunk) -> Vec<(usize, usize, &str)> {
+    hunk.lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let number = line.old_line?;
+            Some((index, number, line.text.trim_end_matches('\r')))
+        })
+        .collect()
 }
 
 fn hunk_new_line_for_old_position(hunk: &PatchHunk, line_index: usize) -> Option<usize> {
@@ -318,34 +409,37 @@ fn hunk_new_line_for_old_position(hunk: &PatchHunk, line_index: usize) -> Option
         })
 }
 
-fn find_hunk_line(hunk: &PatchHunk, needle: &str, new_side: bool) -> Option<(usize, usize)> {
-    let needle = needle.replace("\r\n", "\n").replace('\r', "\n");
-    let needle = needle.trim_end_matches('\n');
-    if needle.is_empty() {
-        return None;
-    }
-
-    let mut text = String::new();
-    let mut starts = Vec::new();
-    for (index, line) in hunk.lines.iter().enumerate() {
-        let line_number = if new_side {
-            line.new_line
-        } else {
-            line.old_line
-        };
-        let Some(line_number) = line_number else {
+/// Longest contiguous run of `needle` lines present in `rows`, as `(needle start, row start, run length)`.
+///
+/// A replacement may be longer than the patch's ±context window, so only part of it is shown. Matching the
+/// longest shared run keeps the anchor at the real file position instead of falling back to line 1. Runs start
+/// only on a non-blank line, so indentation-only context never wins the match.
+fn longest_shared_run(
+    needle: &[&str],
+    rows: &[(usize, usize, &str)],
+) -> Option<(usize, usize, usize)> {
+    let mut best: Option<(usize, usize, usize)> = None;
+    for (needle_index, needle_line) in needle.iter().enumerate() {
+        if needle_line.trim().is_empty() {
             continue;
-        };
-        starts.push((text.len(), index, line_number));
-        text.push_str(&line.text);
-        text.push('\n');
+        }
+        for (row_index, (_, _, row_text)) in rows.iter().enumerate() {
+            if row_text != needle_line {
+                continue;
+            }
+            let mut length = 0;
+            while needle_index + length < needle.len()
+                && row_index + length < rows.len()
+                && rows[row_index + length].2 == needle[needle_index + length]
+            {
+                length += 1;
+            }
+            if best.is_none_or(|(best_length, _, _)| length > best_length) {
+                best = Some((length, needle_index, row_index));
+            }
+        }
     }
-    let offset = text.find(needle)?;
-    starts
-        .into_iter()
-        .take_while(|(start, _, _)| *start <= offset)
-        .last()
-        .map(|(_, index, line_number)| (index, line_number))
+    best.map(|(length, needle_start, row_start)| (needle_start, row_start, length))
 }
 
 /// Classify a Pi tool into the ACP kind the native Pager cards dispatch on.
