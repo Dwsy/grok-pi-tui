@@ -231,8 +231,8 @@ pub fn resolve_session_path(session_id: &str) -> Option<String> {
     if session_id.trim().is_empty() {
         return None;
     }
-    if psm_server_is_listening(DEFAULT_PSM_WS_PORT)
-        && let Some(db_path) = default_database_path()
+    if let Some(db_path) = default_database_path()
+        && db_path.exists()
         && let Some(found) = resolve_session_path_in_db(&db_path, session_id)
     {
         return Some(found);

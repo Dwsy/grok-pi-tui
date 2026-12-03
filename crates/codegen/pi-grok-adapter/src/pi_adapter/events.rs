@@ -343,12 +343,40 @@ impl PiAgent {
             "bash_execution_update" => self.handle_bash_execution_update(&event).await,
             "extension_ui_request" => self.handle_extension_ui(event).await?,
             "extension_error" => {
-                let message = event
+                let raw_error = event
                     .get("error")
                     .map(json_text)
                     .filter(|text| !text.is_empty())
                     .or_else(|| string(&event, &["message"]).map(ToOwned::to_owned))
                     .unwrap_or_else(|| "Pi extension error".to_string());
+                let ext_label = string(&event, &["extensionPath"]).and_then(|p| {
+                    let trimmed = p.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    if trimmed.starts_with("command:") {
+                        return Some(trimmed.to_string());
+                    }
+                    let path = std::path::Path::new(trimmed);
+                    let file = path.file_name().and_then(|s| s.to_str());
+                    let parent = path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str());
+                    match (parent, file) {
+                        (Some(dir), Some("index.ts" | "index.js" | "index.mjs")) => {
+                            Some(dir.to_string())
+                        }
+                        (_, Some(name)) => Some(name.to_string()),
+                        _ => Some(trimmed.to_string()),
+                    }
+                });
+                let ev_name = string(&event, &["event"]).filter(|s| !s.trim().is_empty());
+                let message = match (ext_label, ev_name) {
+                    (Some(ext), Some(ev)) => format!("[{ext} ({ev})] {raw_error}"),
+                    (Some(ext), None) => format!("[{ext}] {raw_error}"),
+                    _ => raw_error,
+                };
                 self.send_ui_notification(&message, Some("error")).await;
             }
             "compaction_start" | "auto_compaction_start" => {
