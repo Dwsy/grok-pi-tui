@@ -17,7 +17,8 @@ use super::setters::{
     set_respect_manual_folds_inner, set_screen_mode_inner, set_scroll_lines_inner,
     set_scroll_mode_inner, set_scroll_speed_inner, set_session_recap_inner,
     set_show_thinking_blocks_inner, set_show_tips_inner, set_side_by_side_edit_inner,
-    set_side_by_side_word_highlight_inner, set_simple_mode_inner, set_theme_inner,
+    set_side_by_side_word_highlight_inner, set_simple_mode_inner, set_skip_welcome_inner,
+    set_theme_inner,
     set_thinking_border_colors_inner, set_thinking_stream_mode_inner, set_timeline_haptics_inner,
     set_timeline_inner,
     set_timestamps, set_timestamps_inner, set_tool_call_density_inner,
@@ -1233,6 +1234,7 @@ pub(in crate::app::dispatch) fn action_for_reset(
         ("display_refresh_auto_cadence", SettingValue::Bool(b)) => {
             Some(Action::SetDisplayRefreshAutoCadence(*b))
         }
+        ("skip_welcome", SettingValue::Bool(b)) => Some(Action::SetSkipWelcome(*b)),
         // hunk_tracker_mode: canonical enum string round-trip.
         ("hunk_tracker_mode", SettingValue::Enum(s)) => {
             Some(Action::SetHunkTrackerMode((*s).to_string()))
@@ -1542,6 +1544,16 @@ pub(in crate::app::dispatch) fn apply_setting_rollback(
             }
         }
         ("scroll_lines", SettingValue::Int(i)) => set_scroll_lines_inner(app, *i as u8),
+        // skip_welcome: same pattern as `display_refresh_auto_cadence` — the value is
+        // re-read from disk (prime clears the cache), and a false rollback restores None.
+        ("skip_welcome", SettingValue::Bool(b)) => {
+            if !*b {
+                app.current_ui.skip_welcome = None;
+            } else {
+                set_skip_welcome_inner(app, *b);
+            }
+            crate::appearance::cache::prime(&app.current_ui);
+        }
         // vim_mode: direct inner call.
         ("vim_mode", SettingValue::Bool(b)) => set_vim_mode_inner(app, *b),
         ("remember_tool_approvals", SettingValue::Bool(b)) => {

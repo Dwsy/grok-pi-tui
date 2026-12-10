@@ -1850,6 +1850,35 @@ pub fn default_settings() -> Vec<SettingMeta> {
             hidden_in_minimal: false,
             external_only: false,
         },
+        // SHELL-owned: `[ui].skip_welcome`. Restart-required (startup picks a
+        // landing view once); a plain `grok-pi` start goes straight to an
+        // empty session instead of the welcome screen.
+        SettingMeta {
+            key: "skip_welcome",
+            category: SettingCategory::Advanced,
+            owner: SettingOwner::Shell,
+            label: "Skip welcome screen",
+            description: "Open an empty session at startup instead of the welcome screen. \
+                          /new still works normally. Restart required.",
+            keywords: &[
+                "welcome",
+                "skip",
+                "startup",
+                "launch",
+                "start",
+                "screen",
+                "landing",
+                "splash",
+                "greeting",
+            ],
+            kind: SettingKind::Bool {
+                default: ui_default.skip_welcome_enabled(),
+            },
+            restart_required: true,
+            hidden_in_minimal: false,
+            external_only: false,
+        },
+
         // Contextual hints: one Advanced row that opens a sub-sheet of per-tip toggles
         // It applies live (restart_required: false); the group carries no value and its children are hidden from the top-level list
         SettingMeta {

@@ -808,6 +808,9 @@ pub enum Action {
     SetAutoUpdate(bool),
     /// Commit `[ui.display_refresh].auto_cadence_enabled`. Restart-required: cadence is pinned once at startup.
     SetDisplayRefreshAutoCadence(bool),
+    /// Commit the `skip_welcome` preference. Persisted to `[ui].skip_welcome`.
+    /// Restart-required: the landing view is picked once at startup.
+    SetSkipWelcome(bool),
     /// Preview a theme without persisting; updates the live display only.
     /// Used by the picker on Up/Down and Esc (revert).
     PreviewTheme(String),

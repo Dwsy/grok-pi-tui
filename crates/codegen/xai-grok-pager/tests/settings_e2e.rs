@@ -58,6 +58,7 @@ const ALL_SETTINGS_EXERCISED: &[&str] = &[
     "default_selected_permission",
     "plan_mode",
     "show_tips",
+    "skip_welcome",
     "auto_update",
     "fork_secondary_model",
     "show_thinking_blocks",
@@ -281,6 +282,9 @@ fn assert_set_bool_action(outcome: SettingsKeyOutcome, key: &str, expected: bool
 
         ("show_tips", Action::SetShowTips(b)) => {
             assert_eq!(b, expected, "SetShowTips value differs from expected")
+        }
+        ("skip_welcome", Action::SetSkipWelcome(b)) => {
+            assert_eq!(b, expected, "SetSkipWelcome value differs from expected")
         }
         ("auto_update", Action::SetAutoUpdate(b)) => {
             assert_eq!(b, expected, "SetAutoUpdate value differs from expected")
@@ -1942,6 +1946,7 @@ fn registry_kind_membership_through_pr_14() {
             "toolset.ask_user_question.timeout_enabled",
             "auto_update",
             "show_tips",
+            "skip_welcome",
             "voice_keybind_enabled",
             // Per-tip contextual-hint children (hidden from the top-level list,
             // toggled inside the group sub-sheet) are still Bool settings.
@@ -2127,6 +2132,7 @@ fn defaults_round_trip_through_registry() {
             "voice_stt_language" => SettingValue::Enum("en"),
             "plan_mode" => SettingValue::Enum("off"),
             "show_tips" => SettingValue::Bool(true),
+            "skip_welcome" => SettingValue::Bool(false),
             "auto_update" => SettingValue::Bool(true),
             "fork_secondary_model" => SettingValue::String(String::new()),
             "show_thinking_blocks" => SettingValue::Bool(true),
@@ -6433,6 +6439,47 @@ fn mouse_click_on_voice_stt_language_indicator_opens_picker_in_one_click() {
 // CLI batch: show_tips, auto_update (SHELL Bool, restart_required)
 // ---------------------------------------------------------------------------
 
+/// Space-toggle on `skip_welcome` dispatches typed setter.
+#[test]
+fn space_on_skip_welcome_dispatches_typed_setter() {
+    let mut s = make_state();
+    navigate_to(&mut s, "skip_welcome");
+    let outcome = handle_settings_key(&mut s, &press(KeyCode::Char(' ')));
+    let default_on = UiConfig::default().skip_welcome_enabled();
+    assert_set_bool_action(outcome, "skip_welcome", !default_on);
+}
+
+/// Value-column click on `skip_welcome` toggles in one click.
+#[test]
+fn mouse_click_on_skip_welcome_indicator_toggles_in_one_click() {
+    let mut s = make_state();
+    synth_rects(&mut s);
+    let row_y = row_idx_for(&s, "skip_welcome") as u16;
+    let outcome = handle_settings_mouse(
+        &mut s,
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        72,
+        row_y,
+    );
+    let default_on = UiConfig::default().skip_welcome_enabled();
+    assert_set_bool_action(outcome, "skip_welcome", !default_on);
+}
+
+/// `skip_welcome` is restart-required (startup picks the landing view once).
+#[test]
+fn skip_welcome_is_restart_required_shell_bool() {
+    let reg = SettingsRegistry::defaults();
+    let meta = reg
+        .find("skip_welcome")
+        .expect("registry must contain `skip_welcome`");
+    assert!(
+        meta.restart_required,
+        "skip_welcome must be restart_required (startup reads it once)",
+    );
+    assert_eq!(meta.owner, SettingOwner::Shell);
+    assert!(matches!(meta.kind, SettingKind::Bool { .. }));
+}
+
 /// Space-toggle on `show_tips` dispatches typed setter.
 #[test]
 fn pr13_space_on_show_tips_dispatches_typed_setter() {
@@ -6520,7 +6567,11 @@ fn pr13_cli_batch_defaults_roundtrip_via_current_value_for() {
     use xai_grok_pager::settings::current_value_for;
     let ui = UiConfig::default();
     let pager = PagerLocalSnapshot::default();
-    for (key, expected) in [("show_tips", true), ("auto_update", true)] {
+    for (key, expected) in [
+        ("show_tips", true),
+        ("skip_welcome", false),
+        ("auto_update", true),
+    ] {
         let value = current_value_for(key, &ui, &pager)
             .unwrap_or_else(|| panic!("current_value_for(`{key}`) must resolve"));
         assert_eq!(

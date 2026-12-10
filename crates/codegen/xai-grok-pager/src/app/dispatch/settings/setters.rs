@@ -3401,3 +3401,38 @@ pub(in crate::app::dispatch) fn set_display_refresh_auto_cadence(
         rollback_value: crate::settings::SettingValue::Bool(prev_effective),
     }]
 }
+
+/// State-only mutation for `skip_welcome`.
+pub(super) fn set_skip_welcome_inner(app: &mut AppView, value: bool) {
+    app.current_ui.skip_welcome = Some(value);
+    crate::appearance::cache::set_skip_welcome(value);
+}
+
+/// Outer dispatcher for `Action::SetSkipWelcome`.
+/// SHELL-OWNED: cache mirror and `[ui].skip_welcome` via `Effect::PersistSetting`.
+/// Restart-required, because startup picks the landing view once.
+pub(in crate::app::dispatch) fn set_skip_welcome(app: &mut AppView, new: bool) -> Vec<Effect> {
+    let prev = crate::appearance::cache::load_skip_welcome();
+    if prev == new && app.current_ui.skip_welcome.is_some() {
+        // `.is_some()` lets the first commit of the default value persist
+        // (so the resolver can tell user intent from a managed default).
+        return vec![];
+    }
+    set_skip_welcome_inner(app, new);
+    refresh_open_settings_modals(app);
+    tracing::info!(
+        target: "settings",
+        key = "skip_welcome",
+        value = new,
+        "setting changed",
+    );
+    app.show_toast(&format!(
+        "{} (restart to apply)",
+        save_success_toast("Skip welcome screen", new),
+    ));
+    vec![Effect::PersistSetting {
+        key: "skip_welcome",
+        value: crate::settings::SettingValue::Bool(new),
+        rollback_value: crate::settings::SettingValue::Bool(prev),
+    }]
+}

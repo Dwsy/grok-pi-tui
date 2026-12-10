@@ -114,6 +114,7 @@ pub(super) fn action_for_bool(key: SettingKey, new: bool) -> Option<Action> {
         "combine_queued_prompts" => Action::SetCombineQueuedPrompts(new),
         "invert_scroll" => Action::SetInvertScroll(new),
         "show_tips" => Action::SetShowTips(new),
+        "skip_welcome" => Action::SetSkipWelcome(new),
         "auto_update" => Action::SetAutoUpdate(new),
         "display_refresh_auto_cadence" => Action::SetDisplayRefreshAutoCadence(new),
         _ => return None,

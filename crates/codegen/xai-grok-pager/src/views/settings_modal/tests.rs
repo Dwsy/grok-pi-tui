@@ -755,6 +755,8 @@ fn rows_contain_categories_and_settings_through_pr_14() {
 
             // Advanced category.
             "show_tips",
+            // SHELL-owned skip_welcome (Advanced → Updates), declared right after show_tips.
+            "skip_welcome",
             // Per-tip contextual-hints GROUP row, placed right after `show_tips`
             // Its 3 child toggles (`contextual_hints.{undo,plan_mode,image_input}`) are hidden from the top-level list and reached via the sub-sheet
             "contextual_hints",

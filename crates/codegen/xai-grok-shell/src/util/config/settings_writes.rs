@@ -369,6 +369,11 @@ pub async fn set_pi_tree_file_rollback(value: bool) -> Result<()> {
     update_config(|cfg| cfg.ui.pi_tree_file_rollback = value).await
 }
 
+/// Persist `[ui].pi_tree_skip_summary_prompt` via `update_config`.
+pub async fn set_pi_tree_skip_summary_prompt(value: bool) -> Result<()> {
+    update_config(|cfg| cfg.ui.pi_tree_skip_summary_prompt = value).await
+}
+
 /// Persist a registered host-feature bool through its typed UiConfig binding.
 pub async fn set_host_feature_bool(
     key: crate::host_features::HostFeatureKey,
@@ -626,6 +631,11 @@ pub async fn set_cancel_subagents_on_turn_cancel(value: String) -> Result<()> {
         cfg.ui.cancel_subagents_on_turn_cancel = if value == "ask" { None } else { Some(value) };
     })
     .await
+}
+
+/// Persist `[ui].skip_welcome`. Restart-required: startup picks the landing view once.
+pub async fn set_skip_welcome(value: bool) -> Result<()> {
+    update_config(|cfg| cfg.ui.skip_welcome = Some(value)).await
 }
 
 /// Persist `[ui].screen_mode` (`fullscreen` | `minimal`). Empty clears the key.

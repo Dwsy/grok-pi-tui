@@ -1165,6 +1165,19 @@ fn minimal_will_open_session(term_state: &TerminalState, app: &AppView) -> bool 
         && !app.is_zdr_blocked()
 }
 
+/// `[ui].skip_welcome`: a plain start lands on an empty session instead of the welcome screen.
+///
+/// Full-TUI only: minimal has no welcome screen to skip, and it already opens a session on
+/// its own. The gates deliberately mirror [`minimal_will_open_session`]: a ZDR-blocked account
+/// stays on the welcome notice, while sign-in or folder trust defers the session through
+/// `deferred_startup.new_session` so it opens after the gates resolve.
+fn skip_welcome_active(term_state: &TerminalState, app: &AppView) -> bool {
+    !term_state.screen_mode.is_minimal()
+        && matches!(app.active_view, ActiveView::Welcome)
+        && !app.is_zdr_blocked()
+        && crate::appearance::cache::load_skip_welcome()
+}
+
 /// Run the main event loop until quit.
 /// Returns a [`RunResult`] with optional exit info (for the resume hint) and a flag for restarting the binary to pick up a downloaded update.
 /// The initial theme MUST come from `term_state.initial_theme`; see [`TerminalState::initial_theme`] for why.
@@ -2319,10 +2332,16 @@ pub(crate) async fn run(
             return Ok(finish_run(&mut app));
         }
         presenter.request_presentation(&mut app, terminal, false);
-        if args.initial_prompt().is_none() && !minimal_will_open_session(&term_state, &app) {
+        if args.initial_prompt().is_none()
+            && !minimal_will_open_session(&term_state, &app)
+            && !skip_welcome_active(&term_state, &app)
+        {
             app.finish_startup(xai_grok_telemetry::startup::StartupOutcome::Ok);
         }
-    } else if args.initial_prompt().is_none() && !minimal_will_open_session(&term_state, &app) {
+    } else if args.initial_prompt().is_none()
+        && !minimal_will_open_session(&term_state, &app)
+        && !skip_welcome_active(&term_state, &app)
+    {
         // No session work follows: startup ends at interactive.
         app.finish_startup(xai_grok_telemetry::startup::StartupOutcome::Ok);
     }
@@ -2379,6 +2398,21 @@ pub(crate) async fn run(
             // Sign-in (or folder-trust) still pending: minimal renders the device / external sign-in flow in its live region
             // Defer the empty-session creation so the post-auth (or post-trust) drain (`drain_startup_actions`) opens it
             // Otherwise minimal would authenticate but never create a session, stranding the user on the sign-in screen
+            app.deferred_startup.new_session = true;
+        }
+    }
+
+    // `[ui].skip_welcome`: the full TUI's welcome screen is otherwise the only place a plain
+    // start can go. Mirrors the minimal branch: open now when the gate is open, else defer so
+    // the post-sign-in (or post-trust) drain opens it instead of stranding the user on Welcome.
+    if skip_welcome_active(&term_state, &app) {
+        if app.session_startup_allowed() {
+            let effs = dispatch::dispatch(Action::NewSession, &mut app);
+            if process_effects(effs, &mut tasks, &mut app, &progress_tx) {
+                return Ok(finish_run(&mut app));
+            }
+            presenter.request_presentation(&mut app, terminal, false);
+        } else {
             app.deferred_startup.new_session = true;
         }
     }

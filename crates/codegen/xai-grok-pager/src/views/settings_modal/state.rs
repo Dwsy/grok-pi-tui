@@ -1237,6 +1237,7 @@ pub(super) fn action_for_bool(key: SettingKey, new: bool) -> Option<Action> {
 
         "invert_scroll" => Some(Action::SetInvertScroll(new)),
         "show_tips" => Some(Action::SetShowTips(new)),
+        "skip_welcome" => Some(Action::SetSkipWelcome(new)),
         "auto_update" => Some(Action::SetAutoUpdate(new)),
         "display_refresh_auto_cadence" => Some(Action::SetDisplayRefreshAutoCadence(new)),
         _ => None,

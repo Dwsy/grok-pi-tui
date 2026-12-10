@@ -630,6 +630,12 @@ pub struct UiConfig {
     /// `"fullscreen"` | `"minimal"`; unset uses the product default, fullscreen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_mode: Option<String>,
+    /// Skip the startup welcome screen and open an empty session directly.
+    /// `None` means off (client default; the welcome screen stays). Written by
+    /// the pager's settings modal. Restart required: the landing view is picked
+    /// once at startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_welcome: Option<bool>,
     /// Retired hidden opt-in for terminal-like double/triple-click word/line selection. Superseded by `keep_text_selection =
     /// "word_select"`. Still read only when `keep_text_selection` is unset; Settings clears this on write. `"word_select"` |
     /// unset.
@@ -875,6 +881,7 @@ impl Default for UiConfig {
             prompt_suggestions: None,
             cursor_blink: None,
             screen_mode: None,
+            skip_welcome: None,
             double_click_action: None,
             contextual_hints: ContextualHints::default(),
             combine_queued_prompts: None,
@@ -907,6 +914,16 @@ impl UiConfig {
 
     /// Default for [`Self::confirm_before_rewind`] when unset.
     pub const CONFIRM_BEFORE_REWIND_DEFAULT: bool = true;
+
+    /// Default for [`Self::skip_welcome`] when unset: the welcome screen stays.
+    pub const SKIP_WELCOME_DEFAULT: bool = false;
+
+    /// Whether a plain start skips the welcome screen and opens an empty session.
+    /// The one place the default is applied, so the startup path and the settings
+    /// modal cannot drift.
+    pub fn skip_welcome_enabled(&self) -> bool {
+        self.skip_welcome.unwrap_or(Self::SKIP_WELCOME_DEFAULT)
+    }
 
     pub fn confirm_before_rewind_enabled(&self) -> bool {
         self.confirm_before_rewind

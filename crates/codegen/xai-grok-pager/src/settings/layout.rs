@@ -145,7 +145,7 @@ pub fn section_for(key: SettingKey) -> &'static str {
         "btw_models" | "btw_model" | "btw_model_2" | "btw_model_3" => "Side questions",
 
         // -- Advanced --------------------------------------------------------
-        "auto_update" | "show_tips" => "Updates",
+        "auto_update" | "show_tips" | "skip_welcome" => "Updates",
         "contextual_hints"
         | "contextual_hints.undo"
         | "contextual_hints.plan_mode"

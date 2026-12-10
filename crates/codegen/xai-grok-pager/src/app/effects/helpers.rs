@@ -1473,6 +1473,14 @@ pub(crate) async fn persist_setting(
                 .await
                 .map_err(|e| e.to_string())
         }
+        "skip_welcome" => {
+            let SettingValue::Bool(b) = value else {
+                return Err(kind_mismatch("skip_welcome", "Bool", &value));
+            };
+            xai_grok_shell::util::config::set_skip_welcome(b)
+                .await
+                .map_err(|e| e.to_string())
+        }
         "auto_update" => {
             let SettingValue::Bool(b) = value else {
                 return Err(kind_mismatch("auto_update", "Bool", &value));
@@ -1679,6 +1687,14 @@ pub(crate) async fn persist_setting(
                 return Err(kind_mismatch("pi_tree_file_rollback", "Bool", &value));
             };
             xai_grok_shell::util::config::set_pi_tree_file_rollback(b)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        "pi_tree_skip_summary_prompt" => {
+            let SettingValue::Bool(b) = value else {
+                return Err(kind_mismatch("pi_tree_skip_summary_prompt", "Bool", &value));
+            };
+            xai_grok_shell::util::config::set_pi_tree_skip_summary_prompt(b)
                 .await
                 .map_err(|e| e.to_string())
         }

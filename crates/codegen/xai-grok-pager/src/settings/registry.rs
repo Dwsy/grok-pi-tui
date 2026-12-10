@@ -744,6 +744,8 @@ pub fn current_value_for(
         "screen_mode" => Some(SettingValue::Enum(canonical_screen_mode(
             ui.screen_mode.as_deref(),
         ))),
+        // SHELL: whether a plain start lands on an empty session instead of the welcome screen
+        "skip_welcome" => Some(SettingValue::Bool(ui.skip_welcome_enabled())),
         // SHELL: whether the Ctrl+Space or F8 chord is active; None means true
         "voice_keybind_enabled" => {
             Some(SettingValue::Bool(ui.voice_keybind_enabled.unwrap_or(true)))
@@ -1415,6 +1417,18 @@ mod tests {
                         "screen_mode default drifts from UiConfig::default()",
                     );
                     assert_eq!(*default, "fullscreen");
+                }
+                ("skip_welcome", SettingKind::Bool { default }) => {
+                    assert_eq!(
+                        ui.skip_welcome, None,
+                        "test assumes UiConfig::default().skip_welcome is None",
+                    );
+                    assert_eq!(
+                        *default,
+                        ui.skip_welcome_enabled(),
+                        "skip_welcome default drifts from UiConfig::default()",
+                    );
+                    assert!(!*default, "skip_welcome must default OFF");
                 }
                 // render_mermaid: Option<String>; None reads as "auto"
                 ("render_mermaid", SettingKind::Enum { default, .. }) => {
