@@ -31,8 +31,9 @@ def read(path: Path) -> str:
 
 def source_files(root: Path) -> set[str]:
     output: set[str] = set()
+    ignored_parts = {"target", ".git", ".alma-snapshots", "node_modules"}
     for path in root.rglob("*"):
-        if not path.is_file() or "target" in path.parts or ".git" in path.parts:
+        if not path.is_file() or any(p in ignored_parts for p in path.parts) or path.name == ".DS_Store":
             continue
         output.add(path.relative_to(root).as_posix())
     return output
@@ -65,7 +66,7 @@ def main() -> int:
     adapter_cargo = read(adapter / "Cargo.toml")
     bin_cargo = read(pager_bin / "Cargo.toml")
     adapter_sources = "\n".join(
-        read(path) for path in sorted((adapter / "src").glob("*.rs"))
+        read(path) for path in sorted((adapter / "src").rglob("*.rs"))
     )
     bin_source = read(native_bin) if native_bin.exists() else ""
     pager_app_source = read(pager / "src/app/mod.rs")

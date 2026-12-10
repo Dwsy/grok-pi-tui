@@ -58,6 +58,14 @@ jobs:
           cache-workspace-crates: "true"
           cache-bin: "false"
 
+      - name: Run static agent & architecture invariant checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/test_check_agent_invariants.py
+          python3 scripts/check_agent_invariants.py
+          python3 scripts/extract-changelog-section.py --self-test
+
       - name: Check Pi and Stock compile boundaries
         shell: bash
         run: |
