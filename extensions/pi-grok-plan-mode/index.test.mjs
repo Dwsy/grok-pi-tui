@@ -108,7 +108,7 @@ test("registers enter_plan_mode and exit_plan_mode with proactive prompt snippet
   }
 });
 
-test("tool_call gate blocks bash, non-plan edits, and mutating subagents while allowing plan file & read-only subagents", async () => {
+test("tool_call gate allows bash, blocks non-plan edits and mutating subagents, and allows plan file & read-only subagents", async () => {
   const h = createHarness();
   try {
     const gate = h.handlers.get("tool_call");
@@ -122,9 +122,10 @@ test("tool_call gate blocks bash, non-plan edits, and mutating subagents while a
 
     h.writeControl({ active: true, planFilePath: h.planFile, syncResponses: true });
 
-    const bashRes = await gate({ toolName: "bash", input: { command: "ls" } }, ctx);
-    assert.equal(bashRes.block, true);
-    assert.match(bashRes.reason, /bash is disabled in plan mode/);
+    // bash stays available in plan mode: native Grok's plan_mode_edit_gate only
+    // rejects writes outside the plan file, and read-only exploration needs it.
+    assert.equal(await gate({ toolName: "bash", input: { command: "git log --oneline -5" } }, ctx), undefined);
+    assert.equal(await gate({ toolName: "bash", input: { command: "rg plan extensions" } }, ctx), undefined);
 
     const badEdit = await gate({ toolName: "edit", input: { path: "src/app.ts" } }, ctx);
     assert.equal(badEdit.block, true);

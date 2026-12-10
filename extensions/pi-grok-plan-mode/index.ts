@@ -125,8 +125,12 @@ async function atomicWriteFile(path: string, content: string): Promise<void> {
  * The adapter writes the process-private control file whenever ACP mode
  * changes or an agent calls `enter_plan_mode` / `exit_plan_mode`. This
  * extension owns no UI; it enforces pre-execution `tool_call` boundaries
- * (blocking bash, non-plan edits, and non-read-only subagent spawns) and
- * blocks tool execution until the adapter completes its state/UI transition.
+ * (blocking non-plan edits and non-read-only subagent spawns) and blocks tool
+ * execution until the adapter completes its state/UI transition.
+ *
+ * `bash` stays available in plan mode, matching native Grok's
+ * `plan_mode_edit_gate`, which only rejects writes outside the plan file.
+ * Read-only exploration depends on it (`git log`, `rg`, `cargo metadata`).
  */
 export default function (pi: {
   on(
@@ -141,13 +145,6 @@ export default function (pi: {
   pi.on("tool_call", async (event, ctx) => {
     const control = await readControl();
     if (!control?.active) return;
-
-    if (event.toolName === "bash") {
-      return {
-        block: true,
-        reason: `Rejected: bash is disabled in plan mode. The only writable file is ${control.planFilePath}.`,
-      };
-    }
 
     if (MUTATION_SPAWN_TOOLS.has(event.toolName)) {
       const capabilityMode =

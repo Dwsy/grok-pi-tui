@@ -320,7 +320,8 @@ impl PiPlanTracker {
 // Mirrors Grok's plan_mode.rs templates, adapted for prompt-prefix injection.
 
 fn plan_mode_full_reminder() -> &'static str {
-    "Plan mode is active. Do not make any edits or writes to the system, and do not run bash or mutating subagents (only capability_mode: \"read-only\" subagents are allowed for parallel exploration).\n\n\
+    "Plan mode is active. Do not make any edits or writes to the system, and do not spawn mutating subagents (only capability_mode: \"read-only\" subagents are allowed for parallel exploration).\n\n\
+     Read-only shell commands stay available (git log, rg, ls, cargo metadata) for exploration. Do not use bash to mutate the system.\n\n\
      ## Plan File:\n\
      Write a concise, actionable plan to {plan_path} using the write or edit tool.\n\
      This is the only file you are allowed to edit.\n\
@@ -331,6 +332,7 @@ fn plan_mode_full_reminder() -> &'static str {
 fn plan_mode_sparse_reminder() -> &'static str {
     "Plan mode is still active. Do not make any edits or writes to the system \
      except for the plan file (mutating subagents are blocked unless capability_mode is \"read-only\"). \
+     Read-only bash exploration stays available; do not mutate through it. \
      Once the plan is ready and no blocking question remains, call exit_plan_mode in this same turn."
 }
 

@@ -3,8 +3,10 @@
 Use `/plan-mode` to toggle grok-pi Plan mode for the current Pi session. The keyboard shortcut is `Ctrl+Shift+T` on macOS/Linux and `Ctrl+Alt+T` on Windows.
 
 - Pi can read and search the real repository before proposing an approach.
-- The built-in grok-pi plan extension blocks normal `edit`, `write` and `bash`
-  mutations except for the session-private plan file.
+- The built-in grok-pi plan extension blocks `edit`, `write` and mutating
+  subagents, so the session-private plan file is the only writable file.
+- Read-only `bash` (for example `git log`, `rg`, `ls`) stays available for
+  exploration; use it to read, not to mutate the repository.
 - The mode state is stored beside the Pi session and survives resume.
 - Pi's `exit_plan_mode` bridge opens the native approval view so you can accept
   the plan or request changes before implementation.

@@ -581,11 +581,11 @@ impl PiAgent {
         } else if reentry {
             format!(
                 "Returned to plan mode. Your previous session plan file is at {plan_path_str} ({seed_status}). \
-                 Read and update {plan_path_str} with revised steps, Write Scopes, and Re-plan if: triggers (bash, edits outside the plan file, and non-read-only subagents are blocked), then call exit_plan_mode in this same turn once ready."
+                 Read and update {plan_path_str} with revised steps, Write Scopes, and Re-plan if: triggers (edits outside the plan file and non-read-only subagents are blocked; read-only bash stays available for exploration), then call exit_plan_mode in this same turn once ready."
             )
         } else {
             format!(
-                "Entered plan mode. Bash, edits/writes outside {plan_path_str}, and mutating subagents are now blocked (pass capability_mode: \"read-only\" for parallel exploration). \
+                "Entered plan mode. Edits/writes outside {plan_path_str} and mutating subagents are now blocked (pass capability_mode: \"read-only\" for parallel exploration); read-only bash stays available for exploration, but do not use it to mutate the system. \
                  Write your structured plan to {plan_path_str} (Goal, Ordered Steps, Write Scopes if using Subagents V2, Verification, and Re-plan if: triggers), then call exit_plan_mode proactively in this same turn when ready for user approval."
             )
         };
