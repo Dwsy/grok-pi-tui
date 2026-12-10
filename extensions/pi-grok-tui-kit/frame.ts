@@ -234,8 +234,8 @@ export function computeSplitGeometry(options: {
   const rightWidth = Math.max(minRight, innerWidth - leftWidth - 1);
   const dividerX = 1 + leftWidth;
 
-  const heightRatio = options.heightRatio ?? 0.84;
-  const maxRows = options.maxRows ?? 34;
+  const heightRatio = options.heightRatio ?? 0.9;
+  const maxRows = options.maxRows ?? Math.max(16, Math.floor(options.rows * heightRatio));
   const totalRows = Math.max(16, Math.min(maxRows, Math.floor(options.rows * heightRatio)));
   // With search bar: top(0)+header(1)+midRule(2)+search(3)+splitTop(4)+splitBottom+footer+bottom = 8
   // Without search bar: top(0)+header(1)+splitTop(2)+splitBottom+footer+bottom = 6
