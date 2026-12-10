@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.17-beta.1] - 2026-12-10
+
+### Added
+
+- **`[ui].skip_welcome` turns off the startup welcome screen** — a plain `grok-pi` start always opened on the welcome view, so anyone who just wants the prompt had to press Enter first. Set `skip_welcome = true` (or toggle **Skip welcome screen** in F2 → Advanced → Updates) and startup opens an empty session instead, exactly like the minimal renderer already did. `/new` and every other welcome entry point keep working, and the paywall, ZDR, sign-in, and folder-trust gates still run first because they must be answered before a session can exist. Restart required; the landing view is chosen once at startup.
+
+### Changed
+
+- **Plan mode keeps read-only `bash` for exploration** — The `tool_call` gate in `extensions/pi-grok-plan-mode` rejected every `bash` call, and both reminders plus the adapter's enter/re-entry strings said bash was blocked. Native Grok's `plan_mode_edit_gate` only rejects writes outside the plan file, so plan mode could not run `git log`, `rg`, or `cargo metadata` — the commands needed to read the real repository before proposing a plan. The bash branch is gone: edits, writes and mutating subagents still stay blocked, and the templates now say read-only shell remains available without being a mutation channel.
+
+- **Split overlays use 90% of the terminal height instead of a 34-row cap** — `computeSplitGeometry` defaulted to `heightRatio: 0.84` with `maxRows: 34`, so on a 60-row terminal the review, trace, goal and picker frames stopped at 34 rows and left the bottom of the screen empty. The default is now 90% with `maxRows` derived from the terminal (floored at 16): every size gains a row or two and a 60-row terminal goes from 34 to 54 rows.
+
+### Verification
+
+- `python3 scripts/check_agent_invariants.py` → **8/8** (workflow triggers, Cargo TOML syntax, async `#[cfg]` order, submodule staging, headless adapter, project isolation, 30 Rust injectors, 109 `[ui]` settings parity) and `python3 scripts/test_check_agent_invariants.py` → **7 tests pass**. The script replaces the deleted prose guardrails (`docs/VERIFICATION.md`, `FEATURE_MATRIX`, `NATIVE_GROK_TUI_ALIGNMENT`, the `upstream-changelog` skill) and now runs in `pi-slim-linux-checks.yml` before the compile-boundary job; `AGENTS.md` shrinks around it to the rules that are still enforced.
+- `bun test --timeout 15000 extensions/pi-grok-tui-kit/` → **19 pass, 0 fail** across 2 files (262 `expect()` calls).
+- `node extensions/pi-grok-plan-mode/index.test.mjs` → **6 pass, 0 fail**. The file uses `node:test` with `node:module.registerHooks`, so `bun test` cannot load it.
+- Changelog self-test reports 67 sections; `git diff --check` is clean.
+- No local Cargo command was run — per `AGENTS.md`, Rust verification is delegated to GitHub Actions Linux (`pi-slim-linux-checks.yml`) and this tag's `release.yml` macOS ARM64 build.
+
 ## [0.1.16] - 2026-12-03
 
 ### Added
