@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.18-beta.1] - 2026-12-21
+
+### Added
+
+- **Model and thinking-level pickers save defaults with Ctrl+S** — Pi's model selector persists the highlighted model and the thinking selector persists the level (`app.models.save` / `app.thinking.save` parity). On the Pi lane the choice is written to Pi `settings.json` (`defaultProvider` + `defaultModel`, `defaultThinkingLevel`) with a read-modify-write that preserves every other key; on the Grok lane the model still persists through `PersistSetting`. Both pickers badge the persisted default row with `· default`, and on the Pi lane Enter is session-only while Ctrl+S makes it the default. The selector reloads Pi defaults whenever it opens so badges stay current across edits.
+
+- **Non-blocking file and session pickers** — `@file` and the session picker no longer freeze while indexing. File listing (`fd`) and grep (`rg`) run asynchronously with `AbortSignal` cancellation and timeouts, previews load after a 60 ms debounce with LRU caches, directory listings use a 2 s TTL cache, and session search keeps the local list live while debouncing the SQLite FTS query. SQLite connections are pooled (up to four, 10 s idle close, fingerprint-checked) instead of opened and closed per keystroke, FTS queries apply scope/name filters in SQL, and the substring LIKE fallback runs only for CJK/punctuation or when FTS misses.
+
+### Changed
+
+- **Session tree labels and footer are trimmed** — tool nodes now show `result` or `error` instead of the first line of tool output (the full text stays in `fullText`), and the footer keeps only the primary shortcuts: move, branch, jump, filter, label, close.
+
+- **`/pi-model` points at `/model`** — Pi's native `ModelSelectorComponent` needs an internal `ModelRuntime` the extension context does not expose, so the command now notifies that it is unavailable and directs to the pager-native `/model` (Ctrl+L), including Ctrl+S save-as-default.
+
+### Fixed
+
+- **Multi-character input is no longer dropped** — config TUI, MCP picker and session tree removed the `parseKey(data)` gate that discarded pasted or IME-delivered multi-character chunks; printable characters are appended to the query as before.
+
+### Verification
+
+- `python3 scripts/check_agent_invariants.py` → **8/8** and `python3 scripts/test_check_agent_invariants.py` → **7 tests pass**.
+- `bun test --timeout 15000 extensions/pi-grok-tui-kit/ extensions/pi-grok-mentions/ extensions/pi-grok-tree/ extensions/pi-grok-config/` → **79 pass, 0 fail** across 10 files (921 `expect()` calls).
+- `python3 scripts/extract-changelog-section.py --self-test` and strict extraction for `0.1.18-beta.1` pass; `git diff --check` is clean.
+- No local Cargo command was run — per `AGENTS.md`, Rust verification is delegated to this tag's `release.yml` macOS ARM64 build.
+
 ## [0.1.17] - 2026-12-10
 
 ### Added
