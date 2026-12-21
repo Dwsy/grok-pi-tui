@@ -178,15 +178,17 @@ export function parseSessionTreeJsonl(
         });
       } else if (role === "toolResult" || role === "tool") {
         const toolName = msg.toolName || "tool";
+        const isError = msg.isError === true;
         entries.push({
           id,
           parentId,
           kind: "tool",
           roleLabel: toolName,
           timestamp,
-          summary: firstLine || "result",
+          // Tool output is full text (often code); keep the list label a short status.
+          summary: isError ? "error" : "result",
           fullText: fullText || `[${toolName}] result`,
-          isError: msg.isError === true,
+          isError,
         });
       } else {
         entries.push({

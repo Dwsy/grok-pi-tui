@@ -7,7 +7,6 @@
 
 import {
   matchesKey,
-  parseKey,
   type Component,
   type TuiMouseEvent,
   type TuiMouseEventResult,
@@ -424,14 +423,10 @@ class SessionTreeComponent implements Component {
       rightLines,
       footerHints: [
         { key: "↑/↓", label: "move" },
-        { key: "←/→", label: "page" },
         { key: "Alt+←/→", label: "branch" },
-        { key: "Ctrl+X", label: "copy" },
-        { key: "Shift+L", label: "label" },
-        { key: "Shift+T", label: "time" },
-        { key: "Ctrl+O", label: "filter" },
         { key: "Enter", label: "jump" },
-        { key: "Ctrl+S", label: "summary" },
+        { key: "Ctrl+O", label: "filter" },
+        { key: "Shift+L", label: "label" },
         { key: "Esc", label: "close" },
       ],
       theme: this.theme,
@@ -766,8 +761,7 @@ class SessionTreeComponent implements Component {
       return;
     }
 
-    const parsed = parseKey(data);
-    if (!parsed && data.length > 0 && !data.startsWith("\x1b")) {
+    if (data.length > 0 && !data.startsWith("\x1b")) {
       const printable = [...data].filter((ch) => ch >= " " && ch !== "\x7f").join("");
       if (printable) {
         this.query += printable;

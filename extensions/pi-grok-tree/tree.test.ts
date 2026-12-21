@@ -126,9 +126,36 @@ describe("pi-grok-tree parsing, filtering, and TUI navigation", () => {
       expect(joined).toContain("Current Leaf");
 
       // Search for checkpoint and confirm with Ctrl+S (summarize=true).
-      comp.handleInput("checkpoint");
+      for (const ch of "checkpoint") comp.handleInput(ch);
       comp.handleInput("\x13");
       expect(result).toEqual({ action: "navigate", entryId: "e2", summarize: true });
+    } finally {
+      fs.rmSync(path.dirname(file), { recursive: true, force: true });
+    }
+  });
+
+  test("keeps tool output out of node labels and trims footer shortcuts", () => {
+    const file = writeSampleSession();
+    try {
+      const { entries } = parseSessionTreeJsonl(file, "e4");
+      const toolEntry = entries.find((e) => e.id === "e3")!;
+      expect(toolEntry.summary).toBe("result");
+      expect(toolEntry.fullText).toContain("file contents...");
+
+      const nodes = buildFlattenedSessionTree(entries, "e4");
+      const comp = createSessionTreeTui(
+        { requestRender: () => {} },
+        mockTheme,
+        { nodes, getRows: () => 24 },
+        () => {},
+      );
+      const footer = comp.render(104).at(-2)!;
+      for (const hint of [":branch", ":jump", ":filter", ":label", ":close"]) {
+        expect(footer).toContain(hint);
+      }
+      for (const hint of [":page", ":copy", ":time", ":summary"]) {
+        expect(footer).not.toContain(hint);
+      }
     } finally {
       fs.rmSync(path.dirname(file), { recursive: true, force: true });
     }
