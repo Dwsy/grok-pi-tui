@@ -9,7 +9,7 @@
  * - Fast bounded file & directory preview with binary detection and line numbers
  */
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -72,6 +72,29 @@ const MAX_RG_RESULTS = 200;
 const MAX_PREVIEW_BYTES = 128 * 1024;
 const MAX_PREVIEW_LINES = 500;
 const IGNORED_TREE_DIRS = new Set([".git", "node_modules", "target", ".next", "dist", "build"]);
+const TREE_DIR_CACHE_TTL_MS = 2_000;
+const MAX_TREE_DIR_CACHE_ENTRIES = 256;
+const fileSearchIndexCache = new WeakMap<FileSearchEntry, { nameLower: string; pathLower: string }>();
+
+function getFileSearchIndex(entry: FileSearchEntry): { nameLower: string; pathLower: string } {
+  let cached = fileSearchIndexCache.get(entry);
+  if (!cached) {
+    cached = {
+      nameLower: entry.name.toLowerCase(),
+      pathLower: entry.relPath.toLowerCase(),
+    };
+    fileSearchIndexCache.set(entry, cached);
+  }
+  return cached;
+}
+
+type DirEntryLite = { name: string; isDir: boolean; isSymlink: boolean };
+const treeDirCache = new Map<string, { at: number; entries: DirEntryLite[] }>();
+
+/** Clear cached directory listings (used on Hidden toggle or manual refresh). */
+export function invalidateTreeDirCache(): void {
+  treeDirCache.clear();
+}
 
 // Icon helpers are imported and re-exported from ../pi-grok-tui-kit/icons.ts.
 
@@ -82,10 +105,16 @@ const IGNORED_TREE_DIRS = new Set([".git", "node_modules", "target", ".next", "d
 function listDirSorted(
   absDir: string,
   showHidden: boolean,
-): Array<{ name: string; isDir: boolean; isSymlink: boolean }> {
+): DirEntryLite[] {
+  const cacheKey = `${absDir}|${showHidden ? "1" : "0"}`;
+  const now = Date.now();
+  const cached = treeDirCache.get(cacheKey);
+  if (cached && now - cached.at < TREE_DIR_CACHE_TTL_MS) {
+    return cached.entries;
+  }
   try {
     const entries = fs.readdirSync(absDir, { withFileTypes: true });
-    const out: Array<{ name: string; isDir: boolean; isSymlink: boolean }> = [];
+    const out: DirEntryLite[] = [];
     for (const entry of entries) {
       if (!showHidden && entry.name.startsWith(".")) continue;
       if (entry.isDirectory() && IGNORED_TREE_DIRS.has(entry.name) && !showHidden) continue;
@@ -104,6 +133,11 @@ function listDirSorted(
       if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
       return a.name.localeCompare(b.name);
     });
+    if (treeDirCache.size >= MAX_TREE_DIR_CACHE_ENTRIES) {
+      const oldestKey = treeDirCache.keys().next().value;
+      if (oldestKey !== undefined) treeDirCache.delete(oldestKey);
+    }
+    treeDirCache.set(cacheKey, { at: now, entries: out });
     return out;
   } catch {
     return [];
@@ -226,6 +260,114 @@ export function listWorkspaceFilesWithFd(
   return walkFallbackFiles(rootDir, options.showHidden, limit);
 }
 
+function parseFdOutput(stdout: string, limit: number): FileSearchEntry[] {
+  const out: FileSearchEntry[] = [];
+  for (const rawLine of stdout.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const isDir = line.endsWith("/");
+    const relPath = isDir ? line.slice(0, -1) : line;
+    if (!relPath) continue;
+    const name = path.posix.basename(relPath);
+    out.push({ relPath, name, isDir });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+/**
+ * Non-blocking, cancelable workspace file listing using `fd`. Falls back to
+ * `walkFallbackFiles` if `fd` is unavailable.
+ */
+export function listWorkspaceFilesWithFdAsync(
+  rootDir: string,
+  options: { showHidden: boolean; limit?: number; signal?: AbortSignal } = { showHidden: false },
+): Promise<FileSearchEntry[]> {
+  const limit = options.limit ?? MAX_FD_RESULTS;
+  if (options.signal?.aborted) {
+    return Promise.resolve([]);
+  }
+  const args = [
+    "--color=never",
+    "--strip-cwd-prefix",
+    "--max-results",
+    String(limit),
+    "--exclude",
+    ".git",
+  ];
+  if (options.showHidden) {
+    args.push("--hidden");
+  }
+
+  return new Promise<FileSearchEntry[]>((resolve) => {
+    let settled = false;
+    let child: ReturnType<typeof spawn> | undefined;
+    const finish = (entries: FileSearchEntry[]) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+      resolve(entries);
+    };
+    const onAbort = () => {
+      try {
+        child?.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+      finish([]);
+    };
+    const timer = setTimeout(() => {
+      try {
+        child?.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+      finish([]);
+    }, 3000);
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      child = spawn("fd", args, {
+        cwd: rootDir,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch {
+      finish(walkFallbackFiles(rootDir, options.showHidden, limit));
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const maxBytes = 8 * 1024 * 1024;
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (totalBytes >= maxBytes) return;
+      const remaining = maxBytes - totalBytes;
+      const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+      chunks.push(slice);
+      totalBytes += slice.length;
+    });
+    child.on("error", () => {
+      if (options.signal?.aborted) {
+        finish([]);
+        return;
+      }
+      finish(walkFallbackFiles(rootDir, options.showHidden, limit));
+    });
+    child.on("close", (code) => {
+      if (options.signal?.aborted) {
+        finish([]);
+        return;
+      }
+      if (code === 0) {
+        finish(parseFdOutput(Buffer.concat(chunks).toString("utf8"), limit));
+      } else {
+        finish(walkFallbackFiles(rootDir, options.showHidden, limit));
+      }
+    });
+  });
+}
+
 function fuzzySubsequenceScore(haystack: string, needle: string): number | null {
   if (!needle) return 0;
   if (haystack === needle) return 1000;
@@ -265,8 +407,7 @@ export function filterFileEntries(
 
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
-    const nameLower = entry.name.toLowerCase();
-    const pathLower = entry.relPath.toLowerCase();
+    const { nameLower, pathLower } = getFileSearchIndex(entry);
     let total = 0;
     let ok = true;
     for (const term of terms) {
@@ -361,6 +502,113 @@ export function grepWorkspaceWithRg(
     // rg unavailable.
   }
   return [];
+}
+
+/**
+ * Non-blocking, cancelable `rg --vimgrep --smart-case` workspace search.
+ * Retries with `--fixed-strings` when `rg` reports a regex parse error (code 2).
+ */
+export function grepWorkspaceWithRgAsync(
+  rootDir: string,
+  query: string,
+  options: { showHidden: boolean; limit?: number; signal?: AbortSignal } = { showHidden: false },
+): Promise<GrepHit[]> {
+  const trimmed = query.trim();
+  if (!trimmed || options.signal?.aborted) return Promise.resolve([]);
+  const limit = options.limit ?? MAX_RG_RESULTS;
+
+  const runRg = (fixedStrings: boolean): Promise<{ code: number | null; stdout: string }> =>
+    new Promise((resolve) => {
+      if (options.signal?.aborted) {
+        resolve({ code: null, stdout: "" });
+        return;
+      }
+      const args = [
+        "--vimgrep",
+        "--no-heading",
+        "--color=never",
+        "--smart-case",
+        "--max-count",
+        "6",
+        "--max-columns",
+        "240",
+        "--max-columns-preview",
+        "--glob",
+        "!.git/**",
+      ];
+      if (options.showHidden) args.push("--hidden");
+      if (fixedStrings) args.push("--fixed-strings");
+      args.push("--", trimmed, ".");
+
+      let settled = false;
+      let child: ReturnType<typeof spawn> | undefined;
+      const finish = (res: { code: number | null; stdout: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        options.signal?.removeEventListener("abort", onAbort);
+        resolve(res);
+      };
+      const onAbort = () => {
+        try {
+          child?.kill("SIGKILL");
+        } catch {
+          // Already exited.
+        }
+        finish({ code: null, stdout: "" });
+      };
+      const timer = setTimeout(() => {
+        try {
+          child?.kill("SIGKILL");
+        } catch {
+          // Already exited.
+        }
+        finish({ code: null, stdout: "" });
+      }, 2500);
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+
+      try {
+        child = spawn("rg", args, {
+          cwd: rootDir,
+          stdio: ["ignore", "pipe", "ignore"],
+        });
+      } catch {
+        finish({ code: null, stdout: "" });
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      const maxBytes = 4 * 1024 * 1024;
+      child.stdout?.on("data", (chunk: Buffer) => {
+        if (totalBytes >= maxBytes) return;
+        const remaining = maxBytes - totalBytes;
+        const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+        chunks.push(slice);
+        totalBytes += slice.length;
+      });
+      child.on("error", () => finish({ code: null, stdout: "" }));
+      child.on("close", (code) => {
+        if (options.signal?.aborted) {
+          finish({ code: null, stdout: "" });
+          return;
+        }
+        finish({ code, stdout: Buffer.concat(chunks).toString("utf8") });
+      });
+    });
+
+  return (async () => {
+    let res = await runRg(false);
+    if (options.signal?.aborted) return [];
+    if (res.code === 2) {
+      res = await runRg(true);
+      if (options.signal?.aborted) return [];
+    }
+    if (res.code === 0 || res.code === 1) {
+      return parseRgVimgrepOutput(res.stdout, limit);
+    }
+    return [];
+  })();
 }
 
 // ============================================================================

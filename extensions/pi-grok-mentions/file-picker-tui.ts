@@ -42,6 +42,7 @@ import {
   filterFileEntries,
   getFileIcon,
   grepWorkspaceWithRg,
+  invalidateTreeDirCache,
   listWorkspaceFilesWithFd,
   loadFileOrDirPreview,
   type FilePickerMode,
@@ -67,9 +68,22 @@ export interface FilePickerTuiOptions {
   nerdIcons?: boolean;
   /** Debounce delay in ms for `rg` grep queries while typing (0 = synchronous). */
   grepDebounceMs?: number;
+  /** Debounce delay in ms for preview disk read + syntax highlight (0 = synchronous). */
+  previewDebounceMs?: number;
   /** Optional injected runners for deterministic unit testing. */
   listFiles?: (rootDir: string, showHidden: boolean) => FileSearchEntry[];
+  listFilesAsync?: (
+    rootDir: string,
+    showHidden: boolean,
+    signal?: AbortSignal,
+  ) => Promise<FileSearchEntry[]>;
   runGrep?: (rootDir: string, query: string, showHidden: boolean) => GrepHit[];
+  runGrepAsync?: (
+    rootDir: string,
+    query: string,
+    showHidden: boolean,
+    signal?: AbortSignal,
+  ) => Promise<GrepHit[]>;
   loadPreview?: (
     rootDir: string,
     relPath: string,
@@ -85,6 +99,26 @@ export interface FilePickerTuiOptions {
 }
 
 const defaultHighlightWithPi = createPiCodeHighlighter();
+const MAX_PREVIEW_CACHE = 64;
+const MAX_HIGHLIGHT_CACHE = 64;
+
+function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
+  if (!map.has(key)) return undefined;
+  const value = map.get(key)!;
+  map.delete(key);
+  map.set(key, value);
+  return value;
+}
+
+function lruSet<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
 
 function lineMatchesAnyTerm(line: string, query: string): boolean {
   const terms = query
@@ -103,7 +137,18 @@ export class FilePickerTui implements Component {
   private readonly theme: TuiTheme;
   private readonly done: (selected: FilePickerSelection | undefined) => void;
   private readonly listFilesFn: (rootDir: string, showHidden: boolean) => FileSearchEntry[];
+  private readonly listFilesAsyncFn?: (
+    rootDir: string,
+    showHidden: boolean,
+    signal?: AbortSignal,
+  ) => Promise<FileSearchEntry[]>;
   private readonly runGrepFn: (rootDir: string, query: string, showHidden: boolean) => GrepHit[];
+  private readonly runGrepAsyncFn?: (
+    rootDir: string,
+    query: string,
+    showHidden: boolean,
+    signal?: AbortSignal,
+  ) => Promise<GrepHit[]>;
   private readonly loadPreviewFn: (
     rootDir: string,
     relPath: string,
@@ -111,6 +156,7 @@ export class FilePickerTui implements Component {
   ) => FilePreviewResult;
   private readonly highlightFileFn: (code: string, relPath: string) => string[] | undefined;
   private readonly grepDebounceMs: number;
+  private readonly previewDebounceMs: number;
   private readonly onImageOverlay?: (spec: RemoteTuiImageSpec | undefined) => void;
   private readonly imageCap: TerminalImageCapability;
   private readonly getRows: () => number;
@@ -128,12 +174,17 @@ export class FilePickerTui implements Component {
 
   // fd Files state (cached per showHidden setting so keystrokes stay <2ms)
   private cachedFdFiles: { showHidden: boolean; entries: FileSearchEntry[] } | null = null;
+  private filesPending = false;
+  private filesAbort: AbortController | null = null;
+  private filesRequestSeq = 0;
   private fileHits: FileSearchEntry[] = [];
 
   // rg Grep state
   private grepHits: GrepHit[] = [];
   private lastGrepKey = "";
   private grepTimer: ReturnType<typeof setTimeout> | null = null;
+  private grepAbort: AbortController | null = null;
+  private grepRequestSeq = 0;
   private grepPending = false;
 
   // Selection & scroll state
@@ -142,6 +193,9 @@ export class FilePickerTui implements Component {
   private previewScroll = 0;
   private lastPreviewKey = "";
   private lastPreviewLinesCount = 0;
+  private previewTimer: ReturnType<typeof setTimeout> | null = null;
+  private previewPendingKey = "";
+  private closed = false;
   private readonly previewCache = new Map<string, FilePreviewResult>();
   private readonly highlightCache = new Map<string, string[] | null>();
 
@@ -173,11 +227,14 @@ export class FilePickerTui implements Component {
     this.done = done;
     this.listFilesFn =
       options.listFiles ?? ((root, hidden) => listWorkspaceFilesWithFd(root, { showHidden: hidden }));
+    this.listFilesAsyncFn = options.listFilesAsync;
     this.runGrepFn =
       options.runGrep ?? ((root, q, hidden) => grepWorkspaceWithRg(root, q, { showHidden: hidden }));
+    this.runGrepAsyncFn = options.runGrepAsync;
     this.loadPreviewFn = options.loadPreview ?? loadFileOrDirPreview;
     this.highlightFileFn = options.highlightFile ?? defaultHighlightWithPi;
     this.grepDebounceMs = Math.max(0, options.grepDebounceMs ?? 0);
+    this.previewDebounceMs = Math.max(0, options.previewDebounceMs ?? 0);
     this.onImageOverlay = options.onImageOverlay;
     this.imageCap = detectTerminalImageProtocol(options.env);
     this.getRows = options.getRows ?? (() => 28);
@@ -200,7 +257,27 @@ export class FilePickerTui implements Component {
       clearTimeout(this.grepTimer);
       this.grepTimer = null;
     }
+    if (this.grepAbort) {
+      this.grepAbort.abort();
+      this.grepAbort = null;
+    }
     this.grepPending = false;
+  }
+
+  private clearFilesAsync(): void {
+    if (this.filesAbort) {
+      this.filesAbort.abort();
+      this.filesAbort = null;
+    }
+    this.filesPending = false;
+  }
+
+  private clearPreviewTimer(): void {
+    if (this.previewTimer !== null) {
+      clearTimeout(this.previewTimer);
+      this.previewTimer = null;
+    }
+    this.previewPendingKey = "";
   }
 
   private executeGrepNow(): void {
@@ -208,14 +285,45 @@ export class FilePickerTui implements Component {
     const grepKey = `${this.showHidden ? "1" : "0"}:${this.query}`;
     if (grepKey === this.lastGrepKey) return;
     this.lastGrepKey = grepKey;
-    this.grepHits = this.query.trim()
-      ? this.runGrepFn(this.rootDir, this.query, this.showHidden)
-      : [];
+    const trimmed = this.query.trim();
+    if (!trimmed) {
+      this.grepHits = [];
+      this.clampSelection();
+      return;
+    }
+    if (this.runGrepAsyncFn) {
+      const seq = ++this.grepRequestSeq;
+      const controller = new AbortController();
+      this.grepAbort = controller;
+      this.grepPending = true;
+      this.runGrepAsyncFn(this.rootDir, this.query, this.showHidden, controller.signal)
+        .then((hits) => {
+          if (this.closed || controller.signal.aborted || seq !== this.grepRequestSeq) return;
+          if (this.mode !== "grep") return;
+          this.grepAbort = null;
+          this.grepPending = false;
+          this.grepHits = hits;
+          this.clampSelection();
+          this.tui.requestRender();
+        })
+        .catch(() => {
+          if (this.closed || controller.signal.aborted || seq !== this.grepRequestSeq) return;
+          this.grepAbort = null;
+          this.grepPending = false;
+          this.lastGrepKey = "";
+          this.tui.requestRender();
+        });
+      return;
+    }
+    this.grepHits = this.runGrepFn(this.rootDir, this.query, this.showHidden);
     this.clampSelection();
   }
 
   private finish(selected: FilePickerSelection | undefined): void {
+    this.closed = true;
     this.clearGrepTimer();
+    this.clearFilesAsync();
+    this.clearPreviewTimer();
     this.renderCoalescer.cancel();
     this.syncImageOverlay(undefined);
     this.done(selected);
@@ -257,6 +365,35 @@ export class FilePickerTui implements Component {
 
   private ensureFdFiles(): FileSearchEntry[] {
     if (!this.cachedFdFiles || this.cachedFdFiles.showHidden !== this.showHidden) {
+      if (this.listFilesAsyncFn) {
+        if (!this.filesPending) {
+          const seq = ++this.filesRequestSeq;
+          const showHidden = this.showHidden;
+          const controller = new AbortController();
+          this.filesAbort = controller;
+          this.filesPending = true;
+          this.listFilesAsyncFn(this.rootDir, showHidden, controller.signal)
+            .then((entries) => {
+              if (this.closed || controller.signal.aborted || seq !== this.filesRequestSeq) return;
+              this.filesAbort = null;
+              this.filesPending = false;
+              if (showHidden !== this.showHidden) return;
+              this.cachedFdFiles = { showHidden, entries };
+              if (this.mode === "files") {
+                this.fileHits = filterFileEntries(entries, this.query);
+                this.clampSelection();
+              }
+              this.tui.requestRender();
+            })
+            .catch(() => {
+              if (this.closed || controller.signal.aborted || seq !== this.filesRequestSeq) return;
+              this.filesAbort = null;
+              this.filesPending = false;
+              this.tui.requestRender();
+            });
+        }
+        return [];
+      }
       this.cachedFdFiles = {
         showHidden: this.showHidden,
         entries: this.listFilesFn(this.rootDir, this.showHidden),
@@ -290,7 +427,6 @@ export class FilePickerTui implements Component {
           this.grepPending = true;
           this.grepTimer = setTimeout(() => {
             this.grepTimer = null;
-            this.grepPending = false;
             if (this.mode !== "grep") return;
             this.executeGrepNow();
             this.tui.requestRender();
@@ -351,9 +487,11 @@ export class FilePickerTui implements Component {
 
   private toggleHidden(): void {
     this.showHidden = !this.showHidden;
+    this.clearFilesAsync();
     this.cachedFdFiles = null;
     this.previewCache.clear();
     this.highlightCache.clear();
+    invalidateTreeDirCache();
     this.lastGrepKey = "";
     this.refreshActiveMode(true);
   }
@@ -487,7 +625,7 @@ export class FilePickerTui implements Component {
           this.toggleTreeDir(node);
           return;
         }
-      } else if (this.mode === "grep" && this.grepPending) {
+      } else if (this.mode === "grep" && this.grepPending && !this.runGrepAsyncFn) {
         this.executeGrepNow();
       }
       this.finish(this.getCurrentSelection());
@@ -629,26 +767,49 @@ export class FilePickerTui implements Component {
 
   private getHighlightedLines(relPath: string, rawLines: readonly string[]): string[] | null {
     const key = `${relPath}:${rawLines.length}:${rawLines[0] ?? ""}`;
-    if (this.highlightCache.has(key)) {
-      return this.highlightCache.get(key) ?? null;
-    }
+    const cached = lruGet(this.highlightCache, key);
+    if (cached !== undefined) return cached;
     const normalized = rawLines.map((l) => l.replace(/\t/g, "  "));
     const highlighted = this.highlightFileFn(normalized.join("\n"), relPath);
     const result = highlighted && highlighted.length === rawLines.length ? highlighted : null;
-    this.highlightCache.set(key, result);
+    lruSet(this.highlightCache, key, result, MAX_HIGHLIGHT_CACHE);
     return result;
   }
 
   private getPreview(relPath: string): FilePreviewResult {
     const key = `${this.showHidden ? "1" : "0"}:${this.nerdIcons ? "1" : "0"}:${relPath}`;
-    const cached = this.previewCache.get(key);
+    const cached = lruGet(this.previewCache, key);
     if (cached) return cached;
     const loaded = this.loadPreviewFn(this.rootDir, relPath, {
       showHidden: this.showHidden,
       nerdIcons: this.nerdIcons,
     });
-    this.previewCache.set(key, loaded);
+    lruSet(this.previewCache, key, loaded, MAX_PREVIEW_CACHE);
     return loaded;
+  }
+
+  private getPreviewOrSchedule(relPath: string): FilePreviewResult | null {
+    const key = `${this.showHidden ? "1" : "0"}:${this.nerdIcons ? "1" : "0"}:${relPath}`;
+    const cached = lruGet(this.previewCache, key);
+    if (cached) {
+      this.clearPreviewTimer();
+      return cached;
+    }
+    if (this.previewDebounceMs <= 0) {
+      return this.getPreview(relPath);
+    }
+    if (this.previewPendingKey !== key) {
+      this.clearPreviewTimer();
+      this.previewPendingKey = key;
+      this.previewTimer = setTimeout(() => {
+        this.previewTimer = null;
+        if (this.closed) return;
+        this.previewPendingKey = "";
+        this.getPreview(relPath);
+        this.renderCoalescer.schedule();
+      }, this.previewDebounceMs);
+    }
+    return null;
   }
 
   private renderLeftPane(innerW: number, height: number): string[] {
@@ -658,7 +819,9 @@ export class FilePickerTui implements Component {
 
     if (count === 0) {
       const emptyMsg =
-        this.mode === "grep" && this.grepPending
+        this.mode === "files" && this.filesPending
+          ? " Indexing workspace files with fd..."
+          : this.mode === "grep" && this.grepPending
           ? " Searching workspace with rg..."
           : this.mode === "grep" && !this.query.trim()
             ? " Type to grep workspace with rg..."
@@ -761,12 +924,24 @@ export class FilePickerTui implements Component {
       return empty.slice(0, height).map((l) => fitWidth(l, innerW));
     }
 
-    const preview = this.getPreview(selection.relPath);
+    const preview = this.getPreviewOrSchedule(selection.relPath);
     const icon = this.styleIcon(path.posix.basename(selection.relPath), {
       isDir: selection.isDir,
       expanded: selection.isDir,
     });
     const pad = (s: string) => ` ${s}`;
+    if (!preview) {
+      const metaLines: string[] = [
+        pad(`${icon} ${this.bold(this.fg("accent", selection.title))}`),
+        pad(`${this.fg("dim", "Info: loading preview…")}`),
+        this.fg("border", "─".repeat(innerW)),
+      ];
+      const previewHeight = Math.max(1, height - metaLines.length);
+      this.previewVisibleRows = previewHeight;
+      const body = [this.fg("dim", " Loading preview…")];
+      while (body.length < previewHeight) body.push("");
+      return [...metaLines, ...body].slice(0, height).map((l) => fitWidth(l, innerW));
+    }
     const lineTag = selection.line ? `  ${this.fg("warning", `Line ${selection.line}`)}` : "";
     const detailText =
       preview.kind === "dir"
@@ -918,7 +1093,9 @@ export class FilePickerTui implements Component {
         query: this.query,
         placeholder,
         rightLabel:
-          this.mode === "grep" && this.grepPending
+          this.mode === "files" && this.filesPending
+            ? `indexing… ${modeLabel} `
+            : this.mode === "grep" && this.grepPending
             ? `searching… ${modeLabel} `
             : `${this.itemCount()} ${modeLabel} `,
       },

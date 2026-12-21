@@ -90,6 +90,72 @@ interface SessionCatalogCacheEntry {
 }
 const sessionCatalogCache = new Map<string, SessionCatalogCacheEntry>();
 
+const MAX_CACHED_SQLITE_DBS = 4;
+const SQLITE_IDLE_CLOSE_MS = 10_000;
+interface CachedSqliteHandle {
+  fingerprint: string;
+  db: SqliteDb;
+  timer: ReturnType<typeof setTimeout>;
+}
+const cachedSqliteDbs = new Map<string, CachedSqliteHandle>();
+
+function disposeCachedSqliteHandle(dbPath: string): void {
+  const entry = cachedSqliteDbs.get(dbPath);
+  if (!entry) return;
+  cachedSqliteDbs.delete(dbPath);
+  clearTimeout(entry.timer);
+  try {
+    entry.db.close();
+  } catch {
+    // Already closed.
+  }
+}
+
+/** Close all pooled read-only/lite SQLite connections. */
+export function closeCachedSqliteDbs(): void {
+  for (const key of [...cachedSqliteDbs.keys()]) {
+    disposeCachedSqliteHandle(key);
+  }
+}
+
+function acquireSqliteDb(dbPath: string): SqliteDb | null {
+  if (!dbPath) return null;
+  const fingerprint = getDbFingerprint(dbPath);
+  if (!fingerprint) {
+    disposeCachedSqliteHandle(dbPath);
+    return null;
+  }
+  const existing = cachedSqliteDbs.get(dbPath);
+  if (existing && existing.fingerprint === fingerprint) {
+    clearTimeout(existing.timer);
+    existing.timer = setTimeout(() => disposeCachedSqliteHandle(dbPath), SQLITE_IDLE_CLOSE_MS);
+    existing.timer.unref?.();
+    cachedSqliteDbs.delete(dbPath);
+    cachedSqliteDbs.set(dbPath, existing);
+    return existing.db;
+  }
+  if (existing) {
+    disposeCachedSqliteHandle(dbPath);
+  }
+  const db = openReadOnlySqlite(dbPath);
+  if (!db) return null;
+  while (cachedSqliteDbs.size >= MAX_CACHED_SQLITE_DBS) {
+    const oldestKey = cachedSqliteDbs.keys().next().value;
+    if (oldestKey === undefined) break;
+    disposeCachedSqliteHandle(oldestKey);
+  }
+  const timer = setTimeout(() => disposeCachedSqliteHandle(dbPath), SQLITE_IDLE_CLOSE_MS);
+  timer.unref?.();
+  cachedSqliteDbs.set(dbPath, { fingerprint, db, timer });
+  return db;
+}
+
+function needsSubstringLikeFallback(query: string, ftsHitCount: number): boolean {
+  if (ftsHitCount === 0) return true;
+  // Non-ASCII (CJK) or path/identifier punctuation may not align with FTS5 token boundaries.
+  return /[^\x00-\x7F]|[/_.:-]/.test(query);
+}
+
 /** Precomputed lowercase search fields per SessionRecord to keep keystroke filtering fast on 10k+ rows. */
 interface SessionSearchIndex {
   idLower: string;
@@ -193,7 +259,9 @@ export function openReadOnlySqlite(dbPath: string): SqliteDb | null {
       };
     };
     if (bunSqlite?.Database) {
-      const db = new bunSqlite.Database(dbPath, { readonly: !isLiteDb });
+      const db = isLiteDb
+        ? new bunSqlite.Database(dbPath)
+        : new bunSqlite.Database(dbPath, { readonly: true });
       return {
         prepare: (sql: string) => db.query(sql),
         close: () => db.close(),
@@ -432,7 +500,7 @@ export function loadSessionPickerRecords(
     }
   }
 
-  const db = openReadOnlySqlite(dbPath);
+  const db = acquireSqliteDb(dbPath);
   if (!db) return [];
 
   try {
@@ -536,8 +604,6 @@ export function loadSessionPickerRecords(
     return applyInMemoryOverlays(result);
   } catch {
     return [];
-  } finally {
-    db.close();
   }
 }
 
@@ -566,7 +632,7 @@ export function loadSessionRecordDetails(
     };
   }
   const dbPath = resolved.dbPath;
-  const db = openReadOnlySqlite(dbPath);
+  const db = acquireSqliteDb(dbPath);
   if (!db) return null;
   try {
     const stmt = db.prepare(
@@ -606,8 +672,6 @@ export function loadSessionRecordDetails(
     };
   } catch {
     return null;
-  } finally {
-    db.close();
   }
 }
 
@@ -627,7 +691,7 @@ export function findSessionRecordById(
     return found;
   }
   const dbPath = resolved.dbPath;
-  const db = openReadOnlySqlite(dbPath);
+  const db = acquireSqliteDb(dbPath);
   if (!db) return null;
   try {
     const rows = db
@@ -665,8 +729,6 @@ export function findSessionRecordById(
     return record;
   } catch {
     return null;
-  } finally {
-    db.close();
   }
 }
 
@@ -696,12 +758,24 @@ export function searchSessionPickerRecords(options: {
   const dbPath = resolved.dbPath;
   const limit = options.limit ?? 200;
   const includeDetails = options.includeDetails ?? true;
-  const db = openReadOnlySqlite(dbPath);
+  const db = acquireSqliteDb(dbPath);
   if (!db) return [];
 
   const terms = trimmed.toLowerCase().split(/\s+/).filter(Boolean);
   const firstTerm = terms[0] ?? trimmed.toLowerCase();
   const byId = new Map<string, SessionSearchHit>();
+  const sqlFilterClauses: string[] = [];
+  const sqlFilterParams: unknown[] = [];
+  if (options.scope === "project") {
+    const normCwd = options.currentCwd ? normalizeDirPath(options.currentCwd) : "";
+    if (!normCwd) return [];
+    sqlFilterClauses.push(`(s.cwd = ? OR s.cwd LIKE ?)`);
+    sqlFilterParams.push(normCwd, `${normCwd}${path.sep}%`);
+  }
+  if (options.nameFilter === "named") {
+    sqlFilterClauses.push(`COALESCE(s.name, '') != ''`);
+  }
+  const sqlFilterTail = sqlFilterClauses.length > 0 ? ` AND ${sqlFilterClauses.join(" AND ")}` : "";
 
   try {
     // 1. Fast FTS5 full-text search over `message_fts` (user & assistant messages only).
@@ -738,6 +812,7 @@ export function searchSessionPickerRecords(options: {
              LEFT JOIN session_details_cache d ON d.path = s.path
              WHERE message_fts MATCH ?
                AND message_fts.source_type IN ('user', 'assistant')
+               ${sqlFilterTail}
              GROUP BY s.id
              ORDER BY s.modified DESC
              LIMIT ?`
@@ -758,10 +833,11 @@ export function searchSessionPickerRecords(options: {
              JOIN sessions s ON s.path = message_fts.session_path
              WHERE message_fts MATCH ?
                AND message_fts.source_type IN ('user', 'assistant')
+               ${sqlFilterTail}
              GROUP BY s.id
              ORDER BY s.modified DESC
              LIMIT ?`;
-        const ftsRows = db.prepare(ftsSql).all(ftsQuery, limit);
+        const ftsRows = db.prepare(ftsSql).all(ftsQuery, ...sqlFilterParams, limit);
         for (const row of ftsRows) {
           const [record] = applyInMemoryOverlays([mapSessionRow(row)]);
           if (!record) continue;
@@ -781,9 +857,9 @@ export function searchSessionPickerRecords(options: {
 
     // 2. Metadata + substring LIKE search across all sessions (covers CJK substrings,
     //    session IDs, titles, project paths, and models).
-    if (byId.size < limit) {
-      const whereClauses: string[] = [];
-      const params: unknown[] = [];
+    if (byId.size < limit && needsSubstringLikeFallback(trimmed, byId.size)) {
+      const whereClauses: string[] = [...sqlFilterClauses];
+      const params: unknown[] = [...sqlFilterParams];
       for (const term of terms) {
         const like = `%${term}%`;
         whereClauses.push(
@@ -855,8 +931,6 @@ export function searchSessionPickerRecords(options: {
     );
   } catch {
     return [];
-  } finally {
-    db.close();
   }
 }
 
@@ -981,7 +1055,7 @@ export function loadSessionPreviewMessages(
 ): PreviewMessage[] {
   const maxMessages = options.maxMessages ?? DEFAULT_MAX_PREVIEW_MESSAGES;
   const dbPath = options.dbPath ?? defaultPsmDbPath();
-  const db = openReadOnlySqlite(dbPath);
+  const db = acquireSqliteDb(dbPath);
   if (db) {
     try {
       const rows = db
@@ -1012,8 +1086,6 @@ export function loadSessionPreviewMessages(
       }
     } catch {
       // Fall back to JSONL below.
-    } finally {
-      db.close();
     }
   }
   return loadPreviewFromJsonl(sessionPath, maxMessages);

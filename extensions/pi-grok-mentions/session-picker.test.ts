@@ -581,7 +581,9 @@ describe("SessionPickerTui rendering, keyboard, and mouse interactions", () => {
     picker.handleInput("i");
     picker.handleInput("g");
     expect(dbQueries).toEqual([]);
-    expect(picker.render(100).map(stripAnsi).join("\n")).toContain("searching");
+    const pendingRender = picker.render(100).map(stripAnsi).join("\n");
+    expect(pendingRender).toContain("searching");
+    expect(pendingRender).toContain("Database migration checklist");
 
     await new Promise((r) => setTimeout(r, 60));
     expect(dbQueries).toEqual(["mig"]);

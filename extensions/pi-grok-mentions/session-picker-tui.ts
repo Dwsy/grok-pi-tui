@@ -81,6 +81,8 @@ export interface SessionPickerTuiOptions {
   }) => SessionSearchHit[];
   /** Debounce delay in ms for `searchRecords` full-text SQLite queries (0 = synchronous). */
   searchDebounceMs?: number;
+  /** Debounce delay in ms for lazy preview/details loading while navigating (0 = synchronous). */
+  previewDebounceMs?: number;
   /** Path of the active Pi session; it cannot be deleted from the picker. */
   currentSessionPath?: string;
   /** Injected JSONL mutations (defaults to the session-data helpers). */
@@ -144,6 +146,28 @@ const SESSION_IDENTITY_PALETTE_LIGHT: readonly string[] = [
   "\x1b[38;2;2;132;199m",   // cerulean (#0284C7)
   "\x1b[38;2;154;103;0m",   // warm ochre (#9A6700)
 ];
+const MAX_PREVIEW_CACHE = 48;
+const MAX_PREVIEW_LINE_CACHE = 24;
+const MAX_DETAILS_CACHE = 256;
+const MAX_LOCAL_PREFIX_CACHE = 16;
+
+function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
+  if (!map.has(key)) return undefined;
+  const value = map.get(key)!;
+  map.delete(key);
+  map.set(key, value);
+  return value;
+}
+
+function lruSet<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
 
 function isLightTerminalTheme(theme: TuiTheme): boolean {
   const name = String((theme as { name?: unknown }).name ?? "").toLowerCase();
@@ -195,6 +219,7 @@ export class SessionPickerTui implements Component {
     skipMissingFiles?: boolean;
   }) => SessionSearchHit[];
   private readonly searchDebounceMs: number;
+  private readonly previewDebounceMs: number;
   private readonly getRows: () => number;
   private readonly currentSessionPath?: string;
   private readonly deleteSession: (sessionPath: string) => { ok: boolean; error?: string };
@@ -210,10 +235,24 @@ export class SessionPickerTui implements Component {
   private hits: SessionSearchHit[] = [];
   private searchTimer: ReturnType<typeof setTimeout> | null = null;
   private searchPending = false;
+  private searchGeneration = 0;
   private sortMode: SortMode = "threaded";
   private nameFilter: NameFilter = "all";
   private showPath = false;
   private allFilteredHits: SessionSearchHit[] = [];
+  /** Incremental local-filter candidates; invalidated when records, scope or name filter change. */
+  private localFilterCache: {
+    records: readonly SessionRecord[];
+    query: string;
+    scope: SessionScope;
+    nameFilter: NameFilter;
+    hits: SessionSearchHit[];
+  } | null = null;
+  private localPrefixCache = new Map<string, SessionSearchHit[]>();
+  private localPrefixCacheRecords: readonly SessionRecord[] | null = null;
+  private previewTimer: ReturnType<typeof setTimeout> | null = null;
+  private previewPendingPath = "";
+  private closed = false;
   private mode: "list" | "rename" | "deleteConfirm" = "list";
   private renameDraft = "";
   private deleteTargetPath: string | null = null;
@@ -223,7 +262,7 @@ export class SessionPickerTui implements Component {
   private readonly markdownRenderer?: (text: string, width: number) => string[];
   /** Wrapped preview lines cached per session + width so wheel scrolling is a slice. */
   private readonly previewLineCache = new Map<string, string[]>();
-  private previewLineCacheKey = "";
+  private readonly lightBg: boolean;
   /** In-memory rename overrides so SQLite hits outside the initial slice keep their new name. */
   private readonly renamedNames = new Map<string, string>();
   /** Visual row list for fullscreen project-grouped mode. */
@@ -273,12 +312,14 @@ export class SessionPickerTui implements Component {
     this.loadDetails = options.loadDetails;
     this.searchRecords = options.searchRecords;
     this.searchDebounceMs = Math.max(0, options.searchDebounceMs ?? 0);
+    this.previewDebounceMs = Math.max(0, options.previewDebounceMs ?? 0);
     this.getRows = options.getRows ?? (() => 28);
     this.currentSessionPath = options.currentSessionPath;
     this.deleteSession = options.deleteSession ?? ((p) => deleteSessionJsonl(p));
     this.renameSession = options.renameSession ?? ((p, n) => appendSessionNameToJsonl(p, n));
     this.markdownRenderer = options.markdownRenderer;
     this.previewRender = new RenderCoalescer(() => this.tui.requestRender(), 40);
+    this.lightBg = isLightTerminalTheme(theme);
 
     this.recountSessions();
     this.recomputeHits(true);
@@ -315,6 +356,14 @@ export class SessionPickerTui implements Component {
     this.searchPending = false;
   }
 
+  private clearPreviewTimer(): void {
+    if (this.previewTimer !== null) {
+      clearTimeout(this.previewTimer);
+      this.previewTimer = null;
+    }
+    this.previewPendingPath = "";
+  }
+
   private clearStatusTimer(): void {
     if (this.statusTimer !== null) {
       clearTimeout(this.statusTimer);
@@ -333,7 +382,9 @@ export class SessionPickerTui implements Component {
   }
 
   private finish(selected: SessionRecord | undefined): void {
+    this.closed = true;
     this.clearSearchTimer();
+    this.clearPreviewTimer();
     this.clearStatusTimer();
     this.previewRender.cancel();
     this.draggingDivider = false;
@@ -421,25 +472,88 @@ export class SessionPickerTui implements Component {
     this.clampListScroll();
   }
 
-  private recomputeHits(immediate = false): void {
-    this.clearSearchTimer();
-    if (!immediate && this.searchDebounceMs > 0 && this.query.trim()) {
-      this.searchPending = true;
-      this.searchTimer = setTimeout(() => {
-        this.recomputeHits(true);
-        this.tui.requestRender();
-      }, this.searchDebounceMs);
-      return;
+  private mergeDbSearchHits(baseHits: readonly SessionSearchHit[], dbHits: readonly SessionSearchHit[]): SessionSearchHit[] {
+    if (dbHits.length === 0) return [...baseHits];
+    const seen = new Set(baseHits.map((h) => h.record.id));
+    const merged = [...baseHits];
+    for (const hit of dbHits) {
+      const renamed = this.renamedNames.get(hit.record.path);
+      const record = renamed ? { ...hit.record, name: renamed, title: renamed } : hit.record;
+      if (this.nameFilter === "named" && !record.name?.trim()) continue;
+      if (!seen.has(hit.record.id)) {
+        seen.add(hit.record.id);
+        merged.push(renamed ? { ...hit, record } : hit);
+      }
     }
+    return merged;
+  }
 
+  private runDeferredDbSearch(generation: number): void {
+    this.searchTimer = null;
+    this.searchPending = false;
+    if (this.closed || generation !== this.searchGeneration) return;
+    if (!this.query.trim() || !this.searchRecords) return;
     const prevId = this.hits[this.selectedIndex]?.record.id;
-    let filtered = filterSessionRecords(this.records, {
+    const baseHits = this.localFilterCache?.hits ?? this.allFilteredHits;
+    const dbHits = this.searchRecords({
+      query: this.query,
       scope: this.scope,
       currentCwd: this.currentCwd,
-      query: this.query,
       nameFilter: this.nameFilter,
+      skipMissingFiles: true,
     });
+    if (this.closed || generation !== this.searchGeneration) return;
+    this.applyFilteredHits(this.mergeDbSearchHits(baseHits, dbHits), prevId);
+    this.tui.requestRender();
+  }
+
+  private recomputeHits(immediate = false): void {
+    this.clearSearchTimer();
+    const generation = ++this.searchGeneration;
+    const prevId = this.hits[this.selectedIndex]?.record.id;
+    if (this.localPrefixCacheRecords !== this.records) {
+      this.localPrefixCache.clear();
+      this.localPrefixCacheRecords = this.records;
+    }
+    const prefixKey = `${this.scope}|${this.nameFilter}|${this.query}`;
+    let filtered = lruGet(this.localPrefixCache, prefixKey);
+    if (!filtered) {
+      const cache = this.localFilterCache;
+      const candidates =
+        cache &&
+        cache.records === this.records &&
+        cache.scope === this.scope &&
+        cache.nameFilter === this.nameFilter &&
+        this.query.startsWith(cache.query)
+          ? cache.hits.map((hit) => hit.record)
+          : this.records;
+      filtered = filterSessionRecords(candidates, {
+        scope: this.scope,
+        currentCwd: this.currentCwd,
+        query: this.query,
+        nameFilter: this.nameFilter,
+      });
+      lruSet(this.localPrefixCache, prefixKey, filtered, MAX_LOCAL_PREFIX_CACHE);
+    }
+    this.localFilterCache = {
+      records: this.records,
+      query: this.query,
+      scope: this.scope,
+      nameFilter: this.nameFilter,
+      hits: filtered,
+    };
+
     if (this.query.trim() && this.searchRecords) {
+      // Keep the list live while typing; debounce only the SQLite full-text query.
+      if (!immediate && this.searchDebounceMs > 0) {
+        this.applyFilteredHits(filtered, prevId);
+        this.searchPending = true;
+        this.searchTimer = setTimeout(() => {
+          this.runDeferredDbSearch(generation);
+        }, this.searchDebounceMs);
+        return;
+      }
+
       const dbHits = this.searchRecords({
         query: this.query,
         scope: this.scope,
@@ -447,20 +561,7 @@ export class SessionPickerTui implements Component {
         nameFilter: this.nameFilter,
         skipMissingFiles: true,
       });
-      if (dbHits.length > 0) {
-        const seen = new Set(filtered.map((h) => h.record.id));
-        const merged = [...filtered];
-        for (const hit of dbHits) {
-          const renamed = this.renamedNames.get(hit.record.path);
-          const record = renamed ? { ...hit.record, name: renamed, title: renamed } : hit.record;
-          if (this.nameFilter === "named" && !record.name?.trim()) continue;
-          if (!seen.has(hit.record.id)) {
-            seen.add(hit.record.id);
-            merged.push(renamed ? { ...hit, record } : hit);
-          }
-        }
-        filtered = merged;
-      }
+      filtered = this.mergeDbSearchHits(filtered, dbHits);
     }
     this.applyFilteredHits(filtered, prevId);
   }
@@ -640,19 +741,49 @@ export class SessionPickerTui implements Component {
   }
 
   private getPreviewMessages(record: SessionRecord): PreviewMessage[] {
-    const cached = this.previewCache.get(record.path);
+    const cached = lruGet(this.previewCache, record.path);
     if (cached) return cached;
     const loaded = this.loadPreview(record.path);
-    this.previewCache.set(record.path, loaded);
+    lruSet(this.previewCache, record.path, loaded, MAX_PREVIEW_CACHE);
     return loaded;
+  }
+
+  private getPreviewMessagesOrSchedule(record: SessionRecord): PreviewMessage[] | null {
+    const cached = lruGet(this.previewCache, record.path);
+    if (cached) {
+      this.clearPreviewTimer();
+      return cached;
+    }
+    if (this.previewDebounceMs <= 0) {
+      return this.getPreviewMessages(record);
+    }
+    if (this.previewPendingPath !== record.path) {
+      this.clearPreviewTimer();
+      this.previewPendingPath = record.path;
+      const targetPath = record.path;
+      this.previewTimer = setTimeout(() => {
+        this.previewTimer = null;
+        if (this.closed) return;
+        this.previewPendingPath = "";
+        if (this.loadDetails && !this.detailsCache.has(targetPath)) {
+          lruSet(this.detailsCache, targetPath, this.loadDetails(targetPath), MAX_DETAILS_CACHE);
+        }
+        if (!this.previewCache.has(targetPath)) {
+          lruSet(this.previewCache, targetPath, this.loadPreview(targetPath), MAX_PREVIEW_CACHE);
+        }
+        this.previewRender.schedule();
+      }, this.previewDebounceMs);
+    }
+    return null;
   }
 
   private hydrateDetails(record: SessionRecord): SessionRecord {
     if (!this.loadDetails || record.userMessages !== null) return record;
-    let details = this.detailsCache.get(record.path);
+    let details = lruGet(this.detailsCache, record.path);
     if (details === undefined) {
+      if (this.previewDebounceMs > 0) return record;
       details = this.loadDetails(record.path);
-      this.detailsCache.set(record.path, details);
+      lruSet(this.detailsCache, record.path, details, MAX_DETAILS_CACHE);
     }
     if (!details) return record;
     return {
@@ -940,13 +1071,17 @@ export class SessionPickerTui implements Component {
 
     const textWidth = Math.max(8, innerW - 2);
     const cacheKey = `${selected.path}:bordered:${textWidth}:${this.markdownRenderer ? "md" : "plain"}`;
-    if (cacheKey !== this.previewLineCacheKey) {
-      this.previewLineCache.clear();
-      this.previewLineCacheKey = cacheKey;
-    }
-    let allPreviewLines = this.previewLineCache.get(cacheKey);
+    let allPreviewLines = lruGet(this.previewLineCache, cacheKey);
     if (!allPreviewLines) {
-      const messages = this.getPreviewMessages(selected);
+      const messages = this.getPreviewMessagesOrSchedule(selected);
+      if (!messages) {
+        this.lastPreviewLinesCount = 1;
+        const loading = [this.fg("dim", " Loading preview…")];
+        while (loading.length < previewHeight) loading.push("");
+        return [...headerBlock, ...loading]
+          .slice(0, height)
+          .map((line) => fitWidth(line, innerW));
+      }
       allPreviewLines = [];
       if (messages.length === 0) {
         allPreviewLines.push(this.fg("dim", " (No user/agent messages available for preview)"));
@@ -964,7 +1099,7 @@ export class SessionPickerTui implements Component {
           allPreviewLines.push("");
         }
       }
-      this.previewLineCache.set(cacheKey, allPreviewLines);
+      lruSet(this.previewLineCache, cacheKey, allPreviewLines, MAX_PREVIEW_LINE_CACHE);
     }
 
     this.lastPreviewLinesCount = allPreviewLines.length;
@@ -1086,7 +1221,8 @@ export class SessionPickerTui implements Component {
     }
 
     const visibleSlice = this.groupedRows.slice(this.listScroll, this.listScroll + listHeight);
-    const lightBg = isLightTerminalTheme(this.theme);
+    const lightBg = this.lightBg;
+    const nowMs = Date.now();
     for (const row of visibleSlice) {
       if (lines.length >= height) break;
       if (row.kind === "blank") {
@@ -1104,7 +1240,7 @@ export class SessionPickerTui implements Component {
       const isSelected = hitIndex === this.selectedIndex;
       const rowY = this.bodyStartY + lines.length;
 
-      const ageText = formatRelativeAge(rec.modified) || "—";
+      const ageText = formatRelativeAge(rec.modified, nowMs) || "—";
       const createdText = createdColW > 0 ? formatCompactDate(rec.created) : "";
       const msgsText = msgsColW > 0 ? String(rec.messageCount) : "";
       const modelText =
@@ -1188,7 +1324,7 @@ export class SessionPickerTui implements Component {
     } else {
       wrappedTitle.forEach((tLine, idx) => {
         const styled = this.bold(
-          styleSessionTitle(selected.id, tLine, isLightTerminalTheme(this.theme)),
+          styleSessionTitle(selected.id, tLine, this.lightBg),
         );
         headerLines.push(pad(idx === 0 ? `${detailLabel} ${styled}` : styled));
       });
@@ -1232,13 +1368,17 @@ export class SessionPickerTui implements Component {
     this.previewVisibleRows = previewHeight;
 
     const cacheKey = `${selected.path}:${textW}:${this.markdownRenderer ? "md" : "plain"}`;
-    if (cacheKey !== this.previewLineCacheKey) {
-      this.previewLineCache.clear();
-      this.previewLineCacheKey = cacheKey;
-    }
-    let allPreviewLines = this.previewLineCache.get(cacheKey);
+    let allPreviewLines = lruGet(this.previewLineCache, cacheKey);
     if (!allPreviewLines) {
-      const messages = this.getPreviewMessages(selected);
+      const messages = this.getPreviewMessagesOrSchedule(selected);
+      if (!messages) {
+        this.lastPreviewLinesCount = 1;
+        const loading = [pad(this.fg("dim", "Loading preview…"))];
+        while (loading.length < previewHeight) loading.push("");
+        return [...headerLines, ...loading]
+          .slice(0, height)
+          .map((line) => fitWidth(line, innerW));
+      }
       allPreviewLines = [];
       if (messages.length === 0) {
         allPreviewLines.push(pad(this.fg("dim", "(No user/agent messages available)")));
@@ -1258,7 +1398,7 @@ export class SessionPickerTui implements Component {
           allPreviewLines.push("");
         }
       }
-      this.previewLineCache.set(cacheKey, allPreviewLines);
+      lruSet(this.previewLineCache, cacheKey, allPreviewLines, MAX_PREVIEW_LINE_CACHE);
     }
 
     this.lastPreviewLinesCount = allPreviewLines.length;

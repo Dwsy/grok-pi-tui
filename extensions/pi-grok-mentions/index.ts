@@ -651,6 +651,7 @@ export default function mentions(pi: ExtensionAPI) {
               searchRecords: (opts) =>
                 searchSessionPickerRecords({ ...opts, includeDetails: false }),
               searchDebounceMs: 150,
+              previewDebounceMs: 60,
               getRows: () => {
                 const tRows = (tui as { terminal?: { rows?: number } }).terminal?.rows;
                 return typeof tRows === "number" && tRows > 0 ? tRows : 28;
@@ -724,9 +725,15 @@ export default function mentions(pi: ExtensionAPI) {
   pi.registerCommand(FILE_PICKER_COMMAND, {
     description: "Open the bordered TS file explorer (Tree + fd + rg + Preview)",
     handler: async (args: string, ctx: ExtensionCommandContext) => {
-      const [{ createFilePickerTui }, { REMOTE_TUI_IMAGE_WIDGET_KEY, createPiCodeHighlighter }, piCodingAgent] =
+      const [
+        { createFilePickerTui },
+        { grepWorkspaceWithRgAsync, listWorkspaceFilesWithFdAsync },
+        { REMOTE_TUI_IMAGE_WIDGET_KEY, createPiCodeHighlighter },
+        piCodingAgent,
+      ] =
         await Promise.all([
           import("./file-picker-tui.ts"),
+          import("./file-data.ts"),
           import("../pi-grok-tui-kit/index.ts"),
           import("@earendil-works/pi-coding-agent").catch(() => null),
         ]);
@@ -757,6 +764,11 @@ export default function mentions(pi: ExtensionAPI) {
                 rootDir: cwd,
                 initialQuery,
                 grepDebounceMs: 180,
+                previewDebounceMs: 60,
+                listFilesAsync: (root, showHidden, signal) =>
+                  listWorkspaceFilesWithFdAsync(root, { showHidden, signal }),
+                runGrepAsync: (root, query, showHidden, signal) =>
+                  grepWorkspaceWithRgAsync(root, query, { showHidden, signal }),
                 highlightFile,
                 onImageOverlay: isGrokPiHost() ? emitImageOverlay : undefined,
                 getRows: () => {
@@ -855,6 +867,7 @@ export default function mentions(pi: ExtensionAPI) {
               searchRecords: (opts) =>
                 searchSessionPickerRecords({ ...opts, includeDetails: false }),
               searchDebounceMs: 150,
+              previewDebounceMs: 60,
               getRows: () => {
                 const tRows = (tui as { terminal?: { rows?: number } }).terminal?.rows;
                 return typeof tRows === "number" && tRows > 0 ? tRows : 28;
