@@ -9,7 +9,6 @@
 import path from "node:path";
 import {
   matchesKey,
-  parseKey,
   type Component,
   type TuiMouseEvent,
   type TuiMouseEventResult,
@@ -533,8 +532,7 @@ class PiConfigTuiComponent implements Component {
         this.tui.requestRender();
         return;
       }
-      const parsed = parseKey(data);
-      if (!parsed && data.length > 0 && !data.startsWith("\x1b")) {
+      if (data.length > 0 && !data.startsWith("\x1b")) {
         const printable = [...data].filter((ch) => ch >= " " && ch !== "\x7f").join("");
         if (printable) {
           this.query += printable;

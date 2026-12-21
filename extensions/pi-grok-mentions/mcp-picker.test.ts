@@ -103,7 +103,7 @@ describe("mcp-picker-tui filtering, rendering, keyboard, and mouse", () => {
     comp.handleInput("\t"); // All -> With Tools
     expect(comp.render(100).join("\n")).toContain("(2/3)");
 
-    comp.handleInput("sqlite");
+    for (const ch of "sqlite") comp.handleInput(ch);
     comp.handleInput("\r");
     expect(chosen?.id).toBe("sqlite-local");
   });

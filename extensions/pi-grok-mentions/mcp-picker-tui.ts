@@ -10,7 +10,6 @@
 
 import {
   matchesKey,
-  parseKey,
   type Component,
   type TuiMouseEvent,
   type TuiMouseEventResult,
@@ -552,8 +551,7 @@ class McpPickerComponent implements Component {
       return;
     }
 
-    const parsed = parseKey(data);
-    if (!parsed && data.length > 0 && !data.startsWith("\x1b")) {
+    if (data.length > 0 && !data.startsWith("\x1b")) {
       const printable = [...data].filter((ch) => ch >= " " && ch !== "\x7f").join("");
       if (printable) {
         this.query += printable;
