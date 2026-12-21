@@ -699,6 +699,18 @@ pub enum Action {
     /// The dispatcher switches the active session and persists via `Effect::PersistSetting`.
     /// Does not carry effort; use `Action::SwitchModel` for that.
     SetDefaultModel(acp::ModelId),
+    /// Picker Ctrl+S: switch to the model and persist it as the default even
+    /// when already active (Pi `app.models.save` parity). Shares
+    /// `set_default_model` with `force = true`.
+    SaveDefaultModel(acp::ModelId),
+    /// Picker Ctrl+S on an effort row: apply `effort` to `model_id` (the
+    /// current model, or the pending chained-picker model) and persist it as
+    /// the default thinking level on the Pi lane (Pi `app.thinking.save`
+    /// parity). Session-only on the Grok lane.
+    SaveDefaultThinkingLevel {
+        model_id: acp::ModelId,
+        effort: ReasoningEffort,
+    },
     /// Clear the persisted default model (`cfg.models.default = None`).
     /// Active session's model is unchanged; next session resolves via the shell's default-resolution chain.
     ClearDefaultModel,

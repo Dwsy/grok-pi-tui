@@ -31,6 +31,7 @@ impl SlashCommand for EffortCommand {
         Some(build_effort_arg_items(
             &options,
             ctx.models.reasoning_effort,
+            ctx.models.default_thinking_level,
             true,
             |option| option.id.clone(),
         ))
@@ -362,5 +363,41 @@ mod tests {
         assert_eq!(items[3].insert_text, "low");
         assert!(items[0].match_text.starts_with("a "));
         assert!(items[3].match_text.starts_with("d "));
+    }
+
+    #[test]
+    fn suggest_args_badges_the_persisted_default_effort() {
+        let mut state = ModelState::default();
+        let (id, info) = model_with_reasoning("reasoning-x", "Reasoning X");
+        state.available.insert(id.clone(), info);
+        state.current = Some(id);
+        state.default_thinking_level = Some(ReasoningEffort::High);
+
+        let cmd = EffortCommand;
+        let ctx = AppCtx {
+            models: &state,
+            cwd: std::path::Path::new("."),
+            has_session_announcements: false,
+            billing_surface_visible: true,
+            usage_command_visible: true,
+            workflows_available: true,
+            saved_workflows: &[],
+            workflow_runs: &[],
+            screen_mode: crate::app::ScreenMode::Fullscreen,
+            current_title: None,
+        };
+        let items = cmd.suggest_args(&ctx, "").unwrap();
+        let high = items.iter().find(|i| i.insert_text == "high").unwrap();
+        assert!(
+            high.description.contains("\u{00b7} default"),
+            "default row must badge, description={}",
+            high.description
+        );
+        let xhigh = items.iter().find(|i| i.insert_text == "xhigh").unwrap();
+        assert!(
+            !xhigh.description.contains("default"),
+            "non-default row must not badge, description={}",
+            xhigh.description
+        );
     }
 }

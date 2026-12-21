@@ -41,11 +41,29 @@ pub(crate) fn legacy_effort_options() -> Vec<ReasoningEffortOption> {
         .collect()
 }
 
+/// Whether `value` is the persisted default effort (Pi `defaultThinkingLevel`).
+/// Xhigh/Max compare equal: the adapter collapses Pi `xhigh` to ACP `max`, so a
+/// canonical Xhigh default must still badge an option whose value is Max.
+fn is_default_effort(value: ReasoningEffort, default: Option<ReasoningEffort>) -> bool {
+    match default {
+        None => false,
+        Some(default) => {
+            value == default
+                || matches!(
+                    (value, default),
+                    (ReasoningEffort::Xhigh, ReasoningEffort::Max)
+                        | (ReasoningEffort::Max, ReasoningEffort::Xhigh)
+                )
+        }
+    }
+}
+
 /// Build effort rows for autocomplete from a per-model option list. `match_text` gets an `a `/`b `/…` sort prefix
 /// so the matcher's alphabetical tiebreak preserves the option order.
 pub(crate) fn build_effort_arg_items(
     options: &[ReasoningEffortOption],
     current_effort: Option<ReasoningEffort>,
+    default_effort: Option<ReasoningEffort>,
     mark_active: bool,
     insert_text_for: impl Fn(&ReasoningEffortOption) -> String,
 ) -> Vec<ArgItem> {
@@ -59,11 +77,19 @@ pub(crate) fn build_effort_arg_items(
             // Sort-key prefix: 'a' for top row, 'b' for next, etc
             // Only affects matcher tiebreak ordering, never rendered
             let sort_prefix = char::from(b'a' + idx as u8);
+            // Pi thinking selector badges the persisted default level.
+            let mut description = option.description.clone().unwrap_or_default();
+            if is_default_effort(option.value, default_effort) {
+                if !description.is_empty() {
+                    description.push_str(" \u{00b7} ");
+                }
+                description.push_str("default");
+            }
             ArgItem {
                 display: format!("{}{active_suffix}", option.label),
                 match_text: format!("{sort_prefix} {insert_text}"),
                 insert_text,
-                description: option.description.clone().unwrap_or_default(),
+                description,
             }
         })
         .collect()

@@ -2131,12 +2131,14 @@ fn save_default_model_toast(value: &str) -> String {
     format!("\u{2713} Default model: {value}")
 }
 
-/// Outer dispatcher for `Action::SetDefaultModel`. Switches and persists and toasts.
-/// `PersistSetting` is emitted first for consistent rollback; `SwitchModel` second.
-/// Idempotent: when the same model is already active, this is a no-op.
+/// Outer dispatcher for `Action::SetDefaultModel` / `Action::SaveDefaultModel`.
+/// Switches and persists and toasts. `force` (picker Ctrl+S) persists even when
+/// the model is already active; otherwise idempotent (same model = no-op).
+/// Pi lane persists to Pi `settings.json`; Grok lane via `Effect::PersistSetting`.
 pub(in crate::app::dispatch) fn set_default_model(
     app: &mut AppView,
     new_id: acp::ModelId,
+    force: bool,
 ) -> Vec<Effect> {
     let ActiveView::Agent(aid) = app.active_view else {
         tracing::error!(
@@ -2148,7 +2150,7 @@ pub(in crate::app::dispatch) fn set_default_model(
     };
 
     // Snapshot the previous id and display name from the active agent's session (the same source `set_default_model_inner` mutates and the modal reads)
-    let (prev_id, session_id, available_has_new, new_display) = {
+    let (prev_id, session_id, available_has_new, new_display, new_info) = {
         let Some(agent) = app.agents.get(&aid) else {
             tracing::error!(
                 target: "settings",
@@ -2161,7 +2163,8 @@ pub(in crate::app::dispatch) fn set_default_model(
         let session_id = agent.session.session_id.clone();
         let available_has_new = agent.session.models.available.contains_key(&new_id);
         let new_display = agent.session.models.display_name_for(&new_id);
-        (prev_id, session_id, available_has_new, new_display)
+        let new_info = agent.session.models.available.get(&new_id).cloned();
+        (prev_id, session_id, available_has_new, new_display, new_info)
     };
 
     if !available_has_new {
@@ -2177,14 +2180,19 @@ pub(in crate::app::dispatch) fn set_default_model(
 
     // Usage is counted once the switch succeeds (see `handle_switch_model_complete`),
     // so a rejected or rolled-back switch never counts as a choice.
-    // Idempotent: the same model already active is a no-op
-    if prev_id.as_ref() == Some(&new_id) {
+    // Idempotent unless forced: same model already active is a no-op. The
+    // picker's Ctrl+S (`force`) must still persist the already-active model
+    // as the default (Pi `app.models.save` parity).
+    let changed = prev_id.as_ref() != Some(&new_id);
+    if !changed && !force {
         return vec![];
     }
 
-    let did_mutate = set_default_model_inner(app, &new_id);
-    debug_assert!(did_mutate, "available_has_new gate guarantees mutation");
-    refresh_open_settings_modals(app);
+    if changed {
+        let did_mutate = set_default_model_inner(app, &new_id);
+        debug_assert!(did_mutate, "available_has_new gate guarantees mutation");
+        refresh_open_settings_modals(app);
+    }
     tracing::info!(
         target: "settings",
         key = "default_model",
@@ -2193,13 +2201,33 @@ pub(in crate::app::dispatch) fn set_default_model(
         prev_id = ?prev_id.as_ref().map(|id| id.0.as_ref()),
         "setting changed",
     );
-    app.show_toast(&save_default_model_toast(&new_display));
 
-    // Persist the **model ID** (catalog key), not the display name.
-    // would silently fail to resolve on the next startup.
-    // slugs that must not become the global Build `default_model`.
+    // Persist. Pi lane: the Grok `default_model` config does not drive Pi's
+    // startup default, so write Pi `settings.json` instead (and only there
+    // claim "Default model" in the toast). Grok lane: `PersistSetting`.
     let mut effects: Vec<Effect> = Vec::new();
-    if !app.external_agent && !xai_grok_shell::agent::chat_modes::process_chat_mode_enabled() {
+    let mut toast = save_default_model_toast(&new_display);
+    if app.external_agent {
+        match crate::pi_model_cache::persist_pi_default_model(&new_id, new_info.as_ref()) {
+            Ok(display) => {
+                toast = save_default_model_toast(&display);
+                if let Some(agent) = app.agents.get_mut(&aid) {
+                    agent.session.models.default_model = Some(new_id.clone());
+                }
+                app.models.default_model = Some(new_id.clone());
+            }
+            Err(err) => {
+                tracing::error!(
+                    target: "settings",
+                    key = "default_model",
+                    %err,
+                    "failed to persist Pi default model",
+                );
+                toast = format!("\u{2717} Failed to save default model: {err}");
+            }
+        }
+    } else if !xai_grok_shell::agent::chat_modes::process_chat_mode_enabled() {
+        // Persist the **model ID** (catalog key), not the display name.
         let new_id_str = new_id.0.to_string();
         let prev_id_str = prev_id
             .as_ref()
@@ -2210,6 +2238,16 @@ pub(in crate::app::dispatch) fn set_default_model(
             value: crate::settings::SettingValue::String(new_id_str),
             rollback_value: crate::settings::SettingValue::String(prev_id_str),
         });
+        if let Some(agent) = app.agents.get_mut(&aid) {
+            agent.session.models.default_model = Some(new_id.clone());
+        }
+        app.models.default_model = Some(new_id.clone());
+    }
+    app.show_toast(&toast);
+
+    if !changed {
+        // Forced save-as-default of the already-active model: persist only.
+        return effects;
     }
 
     // Best-effort session-level switch
@@ -2234,6 +2272,115 @@ pub(in crate::app::dispatch) fn set_default_model(
             effort: None,
             prev_model_id: prev_id,
         });
+    }
+    effects
+}
+
+/// Outer dispatcher for `Action::SaveDefaultThinkingLevel` (picker Ctrl+S on
+/// an effort row, Pi `app.thinking.save` parity). Applies the effort to the
+/// session (chained `/model` picker rows also switch the pending model) and,
+/// on the Pi lane, persists it as Pi's `defaultThinkingLevel`. The Grok lane
+/// has no persisted default-effort setting, so it switches the session only
+/// and makes no default claim in the toast.
+pub(in crate::app::dispatch) fn save_default_thinking_level(
+    app: &mut AppView,
+    model_id: acp::ModelId,
+    effort: xai_grok_shell::sampling::types::ReasoningEffort,
+) -> Vec<Effect> {
+    let ActiveView::Agent(aid) = app.active_view else {
+        return vec![];
+    };
+    let (session_id, prev_model, prev_effort, in_catalog) = {
+        let Some(agent) = app.agents.get(&aid) else {
+            return vec![];
+        };
+        (
+            agent.session.session_id.clone(),
+            agent.session.models.current.clone(),
+            agent.session.models.reasoning_effort,
+            agent.session.models.available.contains_key(&model_id),
+        )
+    };
+    if !in_catalog {
+        tracing::error!(
+            target: "settings",
+            key = "default_thinking_level",
+            id = ?model_id,
+            "SaveDefaultThinkingLevel dispatched with model id not in catalog — no-op",
+        );
+        return vec![];
+    }
+
+    let mut toast: Option<String> = None;
+    if app.external_agent {
+        match crate::pi_model_cache::persist_pi_default_thinking_level(effort) {
+            Ok(level) => {
+                if let Some(agent) = app.agents.get_mut(&aid) {
+                    agent.session.models.default_thinking_level = Some(effort);
+                }
+                toast = Some(format!("\u{2713} Default thinking level: {level}"));
+            }
+            Err(err) => {
+                tracing::error!(
+                    target: "settings",
+                    key = "default_thinking_level",
+                    %err,
+                    "failed to persist Pi default thinking level",
+                );
+                toast = Some(format!("\u{2717} Failed to save default thinking level: {err}"));
+            }
+        }
+    }
+
+    let changed = prev_model.as_ref() != Some(&model_id) || prev_effort != Some(effort);
+    let mut effects: Vec<Effect> = Vec::new();
+    if changed {
+        match session_id {
+            Some(sid) => {
+                if let Some(agent) = app.agents.get_mut(&aid) {
+                    agent.session.model_switch_pending = true;
+                }
+                effects.push(Effect::SwitchModel {
+                    agent_id: aid,
+                    session_id: sid,
+                    model_id: model_id.clone(),
+                    effort: Some(effort),
+                    prev_model_id: prev_model.clone(),
+                });
+            }
+            None => {
+                // Mirror `Action::SwitchModel`'s deferred path (no session yet).
+                if let Some(agent) = app.agents.get_mut(&aid) {
+                    let prev_model_now = agent.session.models.current.clone();
+                    let prev_effort_now = agent.session.models.reasoning_effort;
+                    agent.session.models.set_current(model_id.clone(), Some(effort));
+                    let resolved = agent.session.models.reasoning_effort;
+                    let unchanged =
+                        prev_model_now.as_ref() == Some(&model_id) && prev_effort_now == resolved;
+                    if !unchanged {
+                        let rollback_prev = agent
+                            .session
+                            .deferred_model_switch
+                            .take()
+                            .and_then(|prior| prior.prev_model_id)
+                            .or(prev_model_now);
+                        agent.session.deferred_model_switch =
+                            Some(crate::app::agent::DeferredModelSwitch {
+                                model_id: model_id.clone(),
+                                effort: Some(effort),
+                                prev_model_id: rollback_prev,
+                            });
+                        effects.push(Effect::PersistPreferredModel {
+                            model_id: model_id.clone(),
+                            reasoning_effort: resolved,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if let Some(toast) = toast {
+        app.show_toast(&toast);
     }
     effects
 }

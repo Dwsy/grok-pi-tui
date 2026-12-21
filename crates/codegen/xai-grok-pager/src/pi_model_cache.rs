@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 
 use crate::pi_model_config::PiModelConfigSnapshot;
 use crate::pi_resource_config::resolve_pi_agent_dir;
+use xai_grok_shell::sampling::types::ReasoningEffort;
 
 const CACHE_VERSION: u32 = 1;
 const CACHE_FILENAME: &str = "pi-models-cache.json";
@@ -274,6 +275,206 @@ fn acp_effort_for_pi_level(level: &str) -> Option<&'static str> {
     }
 }
 
+/// Canonical Pi thinking-level string for a pager reasoning effort.
+/// Pi stores canonical levels (`off`/`minimal`/…/`xhigh`/`max`) in
+/// `defaultThinkingLevel` and translates per model at session start, so this
+/// mapping is lossless (unlike the ACP wire collapse in
+/// [`acp_effort_for_pi_level`]).
+pub fn pi_level_for_reasoning_effort(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::None => "off",
+        ReasoningEffort::Minimal => "minimal",
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "medium",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::Xhigh => "xhigh",
+        ReasoningEffort::Max => "max",
+    }
+}
+
+/// Canonical pager effort for a Pi thinking-level string.
+pub fn reasoning_effort_for_pi_level(level: &str) -> Option<ReasoningEffort> {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Some(ReasoningEffort::None),
+        "minimal" => Some(ReasoningEffort::Minimal),
+        "low" => Some(ReasoningEffort::Low),
+        "medium" => Some(ReasoningEffort::Medium),
+        "high" => Some(ReasoningEffort::High),
+        "xhigh" => Some(ReasoningEffort::Xhigh),
+        "max" => Some(ReasoningEffort::Max),
+        _ => None,
+    }
+}
+
+/// Resolve Pi's `settings.json` path.
+pub fn pi_settings_path() -> Option<PathBuf> {
+    resolve_pi_agent_dir()
+        .ok()
+        .map(|dir| dir.join("settings.json"))
+}
+
+/// Pi persisted defaults (`defaultProvider`/`defaultModel` as a catalog key,
+/// `defaultThinkingLevel` as a canonical effort) read from `settings.json`.
+/// Both come back `None` when Pi has no such settings. The ACP wire carries
+/// only the session's current model/effort, so selector `· default` badges
+/// read defaults from here.
+pub fn load_pi_default_hints() -> (Option<acp::ModelId>, Option<ReasoningEffort>) {
+    let Some(path) = pi_settings_path() else {
+        return (None, None);
+    };
+    load_pi_default_hints_at(&path)
+}
+
+fn load_pi_default_hints_at(path: &Path) -> (Option<acp::ModelId>, Option<ReasoningEffort>) {
+    let settings: PiSettingsModelHints = fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    // Pi only resolves a default model when provider *and* model are both set.
+    let default_model = match (
+        settings.default_provider.as_deref().map(str::trim),
+        settings.default_model.as_deref().map(str::trim),
+    ) {
+        (Some(provider), Some(model_id)) if !provider.is_empty() && !model_id.is_empty() => {
+            Some(acp::ModelId::new(model_key(provider, model_id)))
+        }
+        _ => None,
+    };
+    let default_thinking_level = settings
+        .default_thinking_level
+        .as_deref()
+        .and_then(reasoning_effort_for_pi_level);
+    (default_model, default_thinking_level)
+}
+
+/// Persist the selected model as Pi's startup default
+/// (`defaultProvider` + `defaultModel` in `settings.json`), mirroring Pi's
+/// `SettingsManager.setDefaultModelAndProvider`. Returns the `provider/model`
+/// display form for the confirmation toast. Only the two default keys are
+/// touched; every other setting is preserved verbatim.
+pub fn persist_pi_default_model(
+    model_id: &acp::ModelId,
+    info: Option<&acp::ModelInfo>,
+) -> anyhow::Result<String> {
+    let path =
+        pi_settings_path().ok_or_else(|| anyhow::anyhow!("could not resolve Pi agent dir"))?;
+    let (provider, bare_id) = split_pi_model_id(model_id, info);
+    persist_pi_default_model_at(&path, provider, bare_id)
+}
+
+fn persist_pi_default_model_at(
+    path: &Path,
+    provider: Option<&str>,
+    model_id: &str,
+) -> anyhow::Result<String> {
+    let provider = provider
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("could not resolve provider for Pi model {model_id}"))?;
+    let model_id = model_id.trim();
+    if model_id.is_empty() {
+        return Err(anyhow::anyhow!("Pi model id must not be empty"));
+    }
+    update_pi_settings_at(path, |doc| {
+        doc.insert("defaultProvider".into(), json!(provider));
+        doc.insert("defaultModel".into(), json!(model_id));
+    })?;
+    Ok(format!("{provider}/{model_id}"))
+}
+
+/// Persist the selected thinking level as Pi's startup default
+/// (`defaultThinkingLevel` in `settings.json`), mirroring Pi's
+/// `SettingsManager.setDefaultThinkingLevel`. Returns the Pi level string.
+pub fn persist_pi_default_thinking_level(effort: ReasoningEffort) -> anyhow::Result<&'static str> {
+    let path =
+        pi_settings_path().ok_or_else(|| anyhow::anyhow!("could not resolve Pi agent dir"))?;
+    let level = pi_level_for_reasoning_effort(effort);
+    persist_pi_default_thinking_level_at(&path, level)?;
+    Ok(level)
+}
+
+fn persist_pi_default_thinking_level_at(path: &Path, level: &str) -> anyhow::Result<()> {
+    update_pi_settings_at(path, |doc| {
+        doc.insert("defaultThinkingLevel".into(), json!(level));
+    })
+}
+
+fn split_pi_model_id<'a>(
+    id: &'a acp::ModelId,
+    info: Option<&'a acp::ModelInfo>,
+) -> (Option<&'a str>, &'a str) {
+    let raw = id.0.as_ref();
+    if let Some((provider, model_id)) = raw.split_once("::") {
+        return (Some(provider), model_id);
+    }
+    let meta = info.and_then(|info| info.meta.as_ref());
+    let provider = meta
+        .and_then(|meta| meta.get("provider"))
+        .and_then(Value::as_str);
+    let model_id = meta
+        .and_then(|meta| meta.get("modelId"))
+        .and_then(Value::as_str)
+        .unwrap_or(raw);
+    (provider, model_id)
+}
+
+/// Read-modify-write Pi `settings.json` touching only the keys `mutate` sets.
+/// Fails fast on invalid/non-object JSON instead of clobbering the file.
+fn update_pi_settings_at(
+    path: &Path,
+    mutate: impl FnOnce(&mut Map<String, Value>),
+) -> anyhow::Result<()> {
+    let mut doc: Map<String, Value> = match fs::read_to_string(path) {
+        Ok(raw) => {
+            let parsed: Value = serde_json::from_str(&raw).map_err(|err| {
+                anyhow::anyhow!(
+                    "Pi settings.json is not valid JSON ({}): {err}",
+                    path.display()
+                )
+            })?;
+            match parsed {
+                Value::Object(map) => map,
+                _ => {
+                    return Err(anyhow::anyhow!(
+                        "Pi settings.json must be a JSON object: {}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(err) => {
+            return Err(anyhow::anyhow!(
+                "failed to read Pi settings.json ({}): {err}",
+                path.display()
+            ));
+        }
+    };
+    mutate(&mut doc);
+    let mut bytes = serde_json::to_vec_pretty(&Value::Object(doc))?;
+    bytes.push(b'\n');
+    write_pi_settings_atomic(path, &bytes)
+}
+
+fn write_pi_settings_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_path = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    let write_result = (|| -> anyhow::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result
+}
+
 fn default_reasoning_efforts() -> Vec<Value> {
     [
         ("none", "Off"),
@@ -457,4 +658,117 @@ fn load_cold_start_models_from_pi_config() -> Option<acp::SessionModelState> {
         current,
         available.into_values().collect(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::SystemTime;
+
+    fn temp_settings_path(name: &str) -> (PathBuf, PathBuf) {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "pi-settings-test-{name}-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("settings.json");
+        (dir, path)
+    }
+
+    #[test]
+    fn persist_default_model_preserves_unknown_keys() {
+        let (dir, path) = temp_settings_path("model");
+        fs::write(
+            &path,
+            r#"{"theme":"dark","customFuture":{"keep":"yes"},"defaultThinkingLevel":"high"}"#,
+        )
+        .expect("seed settings");
+
+        let display =
+            persist_pi_default_model_at(&path, Some("anthropic"), "claude-x").expect("persist");
+        assert_eq!(display, "anthropic/claude-x");
+
+        let doc: Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("read back")).expect("parse");
+        assert_eq!(doc["defaultProvider"], json!("anthropic"));
+        assert_eq!(doc["defaultModel"], json!("claude-x"));
+        assert_eq!(doc["theme"], json!("dark"));
+        assert_eq!(doc["customFuture"]["keep"], json!("yes"));
+        assert_eq!(doc["defaultThinkingLevel"], json!("high"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_default_model_requires_provider() {
+        let (dir, path) = temp_settings_path("noprovider");
+        let err = persist_pi_default_model_at(&path, None, "claude-x").expect_err("must fail");
+        assert!(err.to_string().contains("provider"), "err={err}");
+        assert!(!path.exists(), "no file written on failure");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_default_thinking_level_writes_canonical_pi_level() {
+        let (dir, path) = temp_settings_path("thinking");
+        fs::write(&path, r#"{"defaultModel":"m"}"#).expect("seed settings");
+
+        persist_pi_default_thinking_level_at(
+            &path,
+            pi_level_for_reasoning_effort(ReasoningEffort::None),
+        )
+        .expect("persist");
+        let doc: Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("read back")).expect("parse");
+        assert_eq!(doc["defaultThinkingLevel"], json!("off"));
+        assert_eq!(doc["defaultModel"], json!("m"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_fails_fast_on_invalid_json() {
+        let (dir, path) = temp_settings_path("invalid");
+        fs::write(&path, "not json").expect("seed settings");
+        let err = persist_pi_default_thinking_level_at(&path, "high").expect_err("must fail");
+        assert!(err.to_string().contains("not valid JSON"), "err={err}");
+        assert_eq!(fs::read_to_string(&path).expect("read back"), "not json");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hints_round_trip_persisted_defaults() {
+        let (dir, path) = temp_settings_path("hints");
+        persist_pi_default_model_at(&path, Some("openai"), "gpt-x").expect("persist model");
+        persist_pi_default_thinking_level_at(&path, "xhigh").expect("persist thinking");
+
+        let (model, thinking) = load_pi_default_hints_at(&path);
+        assert_eq!(
+            model.map(|id| id.0.to_string()),
+            Some("openai::gpt-x".to_string())
+        );
+        assert_eq!(thinking, Some(ReasoningEffort::Xhigh));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pi_level_mapping_is_lossless_at_canonical_level() {
+        for effort in [
+            ReasoningEffort::None,
+            ReasoningEffort::Minimal,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Xhigh,
+            ReasoningEffort::Max,
+        ] {
+            assert_eq!(
+                reasoning_effort_for_pi_level(pi_level_for_reasoning_effort(effort)),
+                Some(effort)
+            );
+        }
+        assert_eq!(reasoning_effort_for_pi_level("bogus"), None);
+    }
 }

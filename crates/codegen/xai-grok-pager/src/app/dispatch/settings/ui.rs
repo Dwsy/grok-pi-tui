@@ -171,6 +171,13 @@ fn open_command_arg_picker(
     {
         return vec![];
     }
+    // Pi lane: refresh persisted defaults so `· default` badges are current.
+    // The ACP wire carries only the session's current model/effort.
+    if crate::app::external_agent_active() {
+        let (default_model, default_thinking_level) = crate::pi_model_cache::load_pi_default_hints();
+        agent.session.models.default_model = default_model;
+        agent.session.models.default_thinking_level = default_thinking_level;
+    }
     // Same usage-aware candidates as the inline completion, so both rank alike.
     let mut items =
         agent
