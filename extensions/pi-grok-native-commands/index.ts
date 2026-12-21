@@ -2,8 +2,7 @@ import * as path from "node:path";
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import type { Model } from "@earendil-works/pi-ai";
-import type { Component, TUI } from "@earendil-works/pi-tui";
+import type { Component } from "@earendil-works/pi-tui";
 
 type SessionListProgress = (loaded: number, total: number) => void;
 
@@ -11,19 +10,6 @@ type SessionInfo = {
 	path: string;
 	name?: string;
 };
-
-interface ModelSelectorConstructor {
-	new (
-		tui: TUI,
-		currentModel: Model<any> | undefined,
-		settingsManager: { setDefaultModelAndProvider(provider: string, modelId: string): void },
-		modelRegistry: ExtensionCommandContext["modelRegistry"],
-		scopedModels: readonly [],
-		onSelect: (model: Model<any>) => void,
-		onCancel: () => void,
-		initialSearchInput?: string,
-	): Component;
-}
 
 interface SessionSelectorConstructor {
 	new (
@@ -41,10 +27,6 @@ interface SessionSelectorConstructor {
 interface SessionManagerStatic {
 	list(cwd: string, sessionDir: string | undefined, onProgress?: SessionListProgress): Promise<SessionInfo[]>;
 	listAll(sessionDir?: string, onProgress?: SessionListProgress): Promise<SessionInfo[]>;
-}
-
-interface SettingsManagerStatic {
-	create(cwd: string): { setDefaultModelAndProvider(provider: string, modelId: string): void };
 }
 
 function hostUrl(relativePath: string): string {
@@ -79,45 +61,25 @@ export default async function piGrokNativeCommands(pi: ExtensionAPI) {
 		return;
 	}
 
-	const [{ ModelSelectorComponent }, { SessionSelectorComponent, SessionManager, SettingsManager }] = await Promise.all([
-		import(hostUrl("modes/interactive/components/model-selector.js")) as Promise<{
-			ModelSelectorComponent: ModelSelectorConstructor;
-		}>,
-		Promise.all([
-			import(hostUrl("modes/interactive/components/session-selector.js")),
-			import(hostUrl("core/session-manager.js")),
-			import(hostUrl("core/settings-manager.js")),
-		]).then(([selector, manager, settings]) => ({
-			SessionSelectorComponent: selector.SessionSelectorComponent as SessionSelectorConstructor,
-			SessionManager: manager.SessionManager as SessionManagerStatic,
-			SettingsManager: settings.SettingsManager as SettingsManagerStatic,
-		})),
-	]);
+	const { SessionSelectorComponent, SessionManager } = await Promise.all([
+		import(hostUrl("modes/interactive/components/session-selector.js")),
+		import(hostUrl("core/session-manager.js")),
+	]).then(([selector, manager]) => ({
+		SessionSelectorComponent: selector.SessionSelectorComponent as SessionSelectorConstructor,
+		SessionManager: manager.SessionManager as SessionManagerStatic,
+	}));
 
+	// The native Pi model selector needs Pi's internal ModelRuntime, which the
+	// extension context does not expose (and its constructor signature has
+	// since drifted). The pager-native /model (Ctrl+L) is the supported
+	// selector, including save-as-default (Ctrl+S).
 	pi.registerCommand("pi-model", {
-		description: "[experimental] Open Pi's native model selector",
-		handler: async (args: string, ctx: ExtensionCommandContext) => {
-			if (!remoteTuiAvailable()) {
-				ctx.ui.notify("/pi-model requires PI_GROK_REMOTE_TUI=1", "warning");
-				return;
-			}
-
-			await ctx.ui.custom<void>((tui, _theme, _keybindings, done) => {
-				const selector = new ModelSelectorComponent(
-					tui,
-					ctx.model,
-					SettingsManager.create(ctx.cwd),
-					ctx.modelRegistry,
-					[],
-					(model) => {
-						done(undefined);
-						void pi.setModel(model);
-					},
-					() => done(undefined),
-					args.trim() || undefined,
-				);
-				return selector;
-			});
+		description: "[experimental] Pi native model selector unavailable; use /model",
+		handler: async (_args: string, ctx: ExtensionCommandContext) => {
+			ctx.ui.notify(
+				"/pi-model is unavailable: Pi extension context exposes no ModelRuntime for the native selector; use /model (Ctrl+L)",
+				"warning",
+			);
 		},
 	});
 
