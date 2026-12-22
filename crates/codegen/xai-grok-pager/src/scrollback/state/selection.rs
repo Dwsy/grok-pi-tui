@@ -23,6 +23,7 @@ impl ScrollbackState {
             return;
         }
         self.view_mode = mode;
+        self.release_thinking_hold();
         self.release_pin_reserve_outside_view();
         if self.pin_reserve_active {
             self.reset_pin_reserve_target();

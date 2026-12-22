@@ -15,6 +15,7 @@ impl ScrollbackState {
     }
 
     pub(super) fn arm_pin_reserve(&mut self) {
+        self.release_thinking_hold();
         self.pin_reserve_active = true;
         self.pin_reserve_after_turn = false;
         // Without a target, the release checks do nothing until positioning captures the pose
@@ -1162,6 +1163,56 @@ mod tests {
         state.note_pin_reserve_turn_finished();
         assert_eq!(state.thinking_hold_pad, 0);
         assert!(state.scroll_info().2 < expanded_total);
+
+        set_thinking_stream_mode(prev_mode);
+        set_show_thinking_blocks(prev_show);
+    }
+
+    #[test]
+    fn thinking_height_hold_does_not_turn_unrelated_shrinks_into_blank_tail() {
+        use crate::appearance::cache::{
+            ThinkingStreamMode, load_show_thinking_blocks, load_thinking_stream_mode,
+            set_show_thinking_blocks, set_thinking_stream_mode,
+        };
+
+        let prev_show = load_show_thinking_blocks();
+        let prev_mode = load_thinking_stream_mode();
+        set_show_thinking_blocks(true);
+        set_thinking_stream_mode(ThinkingStreamMode::HeightHold);
+
+        let mut state = ScrollbackState::new();
+        let mut big_ids = Vec::new();
+        for i in 0..40 {
+            big_ids.push(state.push_block(agent_block(&format!("big output line {i}\nextra {i}"))));
+        }
+        let thinking_id = state.push_block(RenderBlock::thinking_streaming());
+        state.set_last_running(true);
+        state.push_chunk_to_thinking(thinking_id, "thought 1\nthought 2\nthought 3\n");
+        state.prepare_layout(80, 12);
+
+        // Finishing the thinking block records a floor, capped to the thinking block's own span.
+        state.finish_running_with_time(thinking_id, Some(500));
+        state.prepare_layout(80, 12);
+        let cap = state.thinking_hold_cap;
+        assert!(cap > 0 && cap <= 6, "cap must stay small (got {cap})");
+
+        // Large unrelated shrink (e.g. settled estimate, group fold, or removed entries)
+        // must never inflate thinking_hold_pad past the cap into a huge blank tail.
+        for id in big_ids {
+            state.remove_entry(id);
+        }
+        state.prepare_layout(80, 12);
+        assert!(
+            state.thinking_hold_pad <= cap,
+            "thinking_hold_pad ({}) exceeded cap ({cap})",
+            state.thinking_hold_pad
+        );
+
+        // Switching view mode clears any remaining held reserve.
+        state.set_view_mode(ViewMode::SingleTurn);
+        assert_eq!(state.thinking_hold_pad, 0);
+        assert_eq!(state.thinking_hold_floor, 0);
+        assert_eq!(state.thinking_hold_cap, 0);
 
         set_thinking_stream_mode(prev_mode);
         set_show_thinking_blocks(prev_show);

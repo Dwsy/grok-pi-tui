@@ -154,6 +154,11 @@ pub struct ScrollbackState {
     /// collapses or folds into a verb group; subsequent tool calls consume the reserve naturally.
     thinking_hold_floor: usize,
 
+    /// Maximum virtual bottom rows that [`Self::thinking_hold_floor`] may reserve.
+    /// Bounded by the height of collapsing/removed thinking entries (and half a viewport)
+    /// so unrelated shrinks or over-estimated entries settling down cannot create huge blank tails.
+    thinking_hold_cap: usize,
+
     /// Extra virtual bottom rows currently added to `total_height` by [`Self::thinking_hold_floor`].
     thinking_hold_pad: usize,
 
@@ -285,6 +290,7 @@ impl ScrollbackState {
             pin_reserve_prompt_id: None,
             pin_reserve_after_turn: false,
             thinking_hold_floor: 0,
+            thinking_hold_cap: 0,
             thinking_hold_pad: 0,
             selected: None,
             selection_box: None,
@@ -740,7 +746,7 @@ impl ScrollbackState {
             .get(&id)
             .is_some_and(|e| matches!(e.block, RenderBlock::Thinking(_)))
         {
-            self.capture_thinking_hold_floor();
+            self.capture_thinking_hold_floor(id);
         }
         // Anchor the viewport top before the removal shifts indices, then re-point it at the survivor if this removal deleted its entry
         self.arm_structural_scroll_anchor();
@@ -971,6 +977,7 @@ impl ScrollbackState {
         self.pin_reserve_prompt_id = None;
         self.pin_reserve_after_turn = false;
         self.thinking_hold_floor = 0;
+        self.thinking_hold_cap = 0;
         self.thinking_hold_pad = 0;
         self.commit_scan_cursor = 0;
         self.commit_expand_ring.clear();
@@ -1351,14 +1358,38 @@ impl ScrollbackState {
 
     /// Record the current unpadded content height as a floor before a thinking block collapses or is removed
     /// under `ThinkingStreamMode::HeightHold`, so the scrollback does not snap back down mid-turn.
-    pub(super) fn capture_thinking_hold_floor(&mut self) {
+    pub(super) fn capture_thinking_hold_floor(&mut self, id: EntryId) {
         if crate::appearance::cache::load_thinking_stream_mode()
             != crate::appearance::cache::ThinkingStreamMode::HeightHold
         {
             return;
         }
+        let Some(idx) = self.entries.get_index_of(&id) else {
+            return;
+        };
+        if !self.visible_entry_range().contains(&idx) {
+            return;
+        }
+        let entry_span = self
+            .layout_cache
+            .as_ref()
+            .and_then(|cache| cache.entries.get(idx))
+            .map(|e| e.height as usize + e.gap_after as usize)
+            .unwrap_or(0);
+        if entry_span == 0 {
+            return;
+        }
         let current_effective = self.total_height.saturating_sub(self.pin_reserve_pad);
         self.thinking_hold_floor = self.thinking_hold_floor.max(current_effective);
+        let hard_cap = if self.viewport_height > 0 {
+            (self.viewport_height as usize) / 2
+        } else {
+            16
+        };
+        self.thinking_hold_cap = self
+            .thinking_hold_pad
+            .saturating_add(entry_span)
+            .min(hard_cap);
     }
 
     /// Virtual bottom padding needed to hold `thinking_hold_floor` above `content_height`.
@@ -1368,15 +1399,21 @@ impl ScrollbackState {
         {
             return 0;
         }
-        self.thinking_hold_floor.saturating_sub(content_height)
+        self.thinking_hold_floor
+            .saturating_sub(content_height)
+            .min(self.thinking_hold_cap)
     }
 
     /// Release any held thinking-collapse reserve (called when a turn finishes or mode switches away).
     pub(super) fn release_thinking_hold(&mut self) {
-        if self.thinking_hold_floor == 0 && self.thinking_hold_pad == 0 {
+        if self.thinking_hold_floor == 0
+            && self.thinking_hold_cap == 0
+            && self.thinking_hold_pad == 0
+        {
             return;
         }
         self.thinking_hold_floor = 0;
+        self.thinking_hold_cap = 0;
         if self.layout_cache.is_some() {
             self.compute_total_height_from_cache();
         } else {
@@ -1511,7 +1548,7 @@ impl ScrollbackState {
             .get(&id)
             .is_some_and(|e| matches!(e.block, RenderBlock::Thinking(_)))
         {
-            self.capture_thinking_hold_floor();
+            self.capture_thinking_hold_floor(id);
         }
         if let Some(entry) = self.get_by_id_mut(id) {
             entry.is_running = false;
@@ -1753,6 +1790,7 @@ impl ScrollbackState {
                 !self.dirty_heights.is_empty() && self.dirty_heights.len() < self.entries.len();
             if width_changed {
                 self.thinking_hold_floor = 0;
+                self.thinking_hold_cap = 0;
                 self.thinking_hold_pad = 0;
                 for entry in self.entries.values_mut() {
                     entry.invalidate_width_caches();
