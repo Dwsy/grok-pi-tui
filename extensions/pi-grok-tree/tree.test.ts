@@ -303,4 +303,80 @@ describe("pi-grok-tree parsing, filtering, and TUI navigation", () => {
       fs.rmSync(path.dirname(file), { recursive: true, force: true });
     }
   });
+
+  test("extracts real toolCall commands, filters them in Turns default, and keeps selectedBg unbroken", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-grok-tree-test-"));
+    const file = path.join(dir, "session.jsonl");
+    try {
+      const lines = [
+        JSON.stringify({ type: "session", id: "s1", timestamp: "2026-11-23T10:00:00Z" }),
+        JSON.stringify({
+          type: "message",
+          id: "u1",
+          parentId: null,
+          timestamp: "2026-11-23T10:01:00Z",
+          message: { role: "user", content: "Check missing column" },
+        }),
+        JSON.stringify({
+          type: "message",
+          id: "a1",
+          parentId: "u1",
+          timestamp: "2026-11-23T10:01:05Z",
+          message: {
+            role: "assistant",
+            content: [{ type: "toolCall", name: "bash", arguments: { command: "grep -rn member_reg sql/" } }],
+          },
+        }),
+        JSON.stringify({
+          type: "message",
+          id: "t1",
+          parentId: "a1",
+          timestamp: "2026-11-23T10:01:06Z",
+          message: { role: "toolResult", toolName: "bash", content: "sql/01.sql:5: match" },
+        }),
+        JSON.stringify({
+          type: "message",
+          id: "a2",
+          parentId: "t1",
+          timestamp: "2026-11-23T10:01:10Z",
+          message: { role: "assistant", content: [{ type: "text", text: "Found missing column." }] },
+        }),
+      ];
+      fs.writeFileSync(file, `${lines.join("\n")}\n`, "utf8");
+
+      const { entries, leafId } = parseSessionTreeJsonl(file, "a2");
+      const toolCallEntry = entries.find((e) => e.id === "a1")!;
+      expect(toolCallEntry.fullText).toBe("$ grep -rn member_reg sql/");
+      expect(toolCallEntry.fullText).not.toContain("[tool: bash]");
+      expect(toolCallEntry.summary).toBe("bash · grep -rn member_reg sql/");
+      expect(toolCallEntry.toolCallDetails).toEqual([
+        { name: "bash", detail: "grep -rn member_reg sql/", label: "grep -rn member_reg sql/" },
+      ]);
+
+      const nodes = buildFlattenedSessionTree(entries, leafId);
+      // Default ("Turns") view hides linear tool-only stub (a1) and tool result (t1).
+      expect(filterTreeNodes(nodes, "default", "").map((n) => n.entry.id)).toEqual(["u1", "a2"]);
+      // "All" view keeps everything.
+      expect(filterTreeNodes(nodes, "all", "").map((n) => n.entry.id)).toEqual(["u1", "a1", "t1", "a2"]);
+
+      // Selected row keeps unbroken ANSI background across inner resets.
+      const ansiTheme: TuiTheme & { bg: (c: string, t: string) => string } = {
+        fg: (_c, t) => `\x1b[36m${t}\x1b[0m`,
+        bg: (_c, t) => `\x1b[48;5;237m${t}\x1b[49m`,
+        bold: (t) => `\x1b[1m${t}\x1b[22m`,
+      };
+      const comp = createSessionTreeTui(
+        { requestRender: () => {} },
+        ansiTheme,
+        { nodes, getRows: () => 24 },
+        () => {},
+      );
+      const rendered = comp.render(104).join("\n");
+      expect(rendered).toContain("▌ ");
+      expect(rendered).toContain("[Turns]");
+      expect(rendered).toContain("\x1b[0m\x1b[48;5;237m");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -61,6 +61,24 @@ const FILTER_CYCLE: readonly TreeFilterMode[] = [
   "all",
 ];
 
+/** Extract the opening ANSI background sequence emitted by `theme.bg(key, ...)`. */
+function probeBgSequence(th: TuiTheme, key: string): string {
+  const bg = (th as { bg?: (k: string, t: string) => string }).bg;
+  if (typeof bg !== "function") return "";
+  const probed = bg(key, "\x00");
+  const idx = probed.indexOf("\x00");
+  return idx > 0 ? probed.slice(0, idx) : "";
+}
+
+/** Paint a row with a continuous background, re-applying after any SGR reset. */
+function applyContinuousBg(line: string, bgOpen: string): string {
+  if (!bgOpen) return line;
+  const patched = line
+    .replace(/\x1b\[0m/g, `\x1b[0m${bgOpen}`)
+    .replace(/\x1b\[49m/g, bgOpen);
+  return `${bgOpen}${patched}\x1b[49m`;
+}
+
 const SGR_MOUSE_RE = /^\x1b\[<(\d+);(\d+);(\d+)([mM])$/;
 
 class SessionTreeComponent implements Component {
@@ -178,6 +196,8 @@ class SessionTreeComponent implements Component {
   private buildLeftLines(leftWidth: number, bodyHeight: number): string[] {
     const th = this.theme;
     const pad = (s: string) => fitWidth(s, leftWidth);
+    const innerW = Math.max(1, leftWidth - 1);
+    const selectedBgOpen = probeBgSequence(th, "selectedBg");
     if (this.filtered.length === 0) {
       return [pad(""), pad(th.fg("muted", "  No matching tree entries"))];
     }
@@ -190,12 +210,13 @@ class SessionTreeComponent implements Component {
       const node = this.filtered[i]!;
       const e = node.entry;
       const selected = i === this.list.selected;
-      const pointer = selected ? styleBold(th, th.fg("accent", "▸")) : " ";
+      // Fixed 2-column left accent bar: never shifts content between states.
+      const pointer = selected ? styleBold(th, th.fg("accent", "▌ ")) : "  ";
       const rail = node.isLeaf
         ? th.fg("warning", "★")
         : node.isOnActivePath
-          ? th.fg(e.kind === "user" ? "accent" : "dim", "┃")
-          : th.fg("borderMuted", "┆");
+          ? th.fg(e.kind === "user" ? "accent" : "muted", "┃")
+          : th.fg("borderMuted", "│");
       const branchGuide = node.prefix ? th.fg("dim", node.prefix) : "";
       const forkTag = node.childCount > 1 ? `${th.fg("warning", `⎇${node.childCount}`)} ` : "";
       const labelTag = e.label ? `${th.fg("warning", `[${e.label}]`)} ` : "";
@@ -205,39 +226,46 @@ class SessionTreeComponent implements Component {
       let body = "";
       if (e.kind === "user") {
         const turnTag = node.turnIndex ? th.fg("dim", `#${node.turnIndex} `) : "";
-        const badge = styleBold(th, th.fg("accent", "◆ You"));
+        const badge = selected ? styleBold(th, th.fg("accent", "◆")) : th.fg("accent", "◆");
         const msg = highlightTerms(e.summary, this.query, highlightMatch);
         body = `${badge} ${turnTag}${selected ? styleBold(th, th.fg("text", msg)) : th.fg("text", msg)}`;
       } else if (e.kind === "assistant" && e.isToolOnly) {
         const toolNames = highlightTerms(e.summary, this.query, highlightMatch);
         const badge = th.fg("dim", "  ↳");
-        body = `${badge} ${selected ? styleBold(th, th.fg("muted", toolNames)) : th.fg("dim", toolNames)}`;
+        body = `${badge} ${selected ? styleBold(th, th.fg("text", toolNames)) : th.fg("dim", toolNames)}`;
       } else if (e.kind === "assistant") {
-        const badge = styleBold(th, th.fg("success", "◇ Agent"));
+        const badge = selected ? styleBold(th, th.fg("success", "◇")) : th.fg("success", "◇");
         const msg = highlightTerms(e.summary, this.query, highlightMatch);
         const toolCount =
           e.toolCalls && e.toolCalls.length > 0
             ? ` ${th.fg("dim", `· ${e.toolCalls.length} tool${e.toolCalls.length > 1 ? "s" : ""}`)}`
             : "";
-        body = `${badge} ${selected ? styleBold(th, th.fg("text", msg)) : th.fg("text", msg)}${toolCount}`;
+        const msgStyled = selected
+          ? styleBold(th, th.fg("text", msg))
+          : node.isOnActivePath
+            ? th.fg("text", msg)
+            : th.fg("muted", msg);
+        body = `${badge} ${msgStyled}${toolCount}`;
       } else if (e.kind === "tool") {
         const icon = e.isError ? th.fg("error", "✗") : th.fg("dim", "·");
         const toolBadge = th.fg(e.isError ? "error" : "muted", e.roleLabel);
-        const snippet = highlightTerms(e.summary, this.query, highlightMatch);
+        const lineHint = e.lineCount && e.lineCount > 1 ? ` · ${e.lineCount}L` : "";
+        const statusText = e.isError ? `${e.summary}${lineHint}` : lineHint ? `${e.lineCount}L` : e.summary;
+        const snippet = highlightTerms(statusText, this.query, highlightMatch);
         body = `  ${icon} ${toolBadge} ${selected ? th.fg("text", snippet) : th.fg("dim", snippet)}`;
       } else if (e.kind === "branch") {
         const icon = e.roleLabel === "Compact" ? "⟳" : "⎇";
         const badge = styleBold(th, th.fg("warning", `${icon} ${e.roleLabel}`));
         const msg = highlightTerms(e.summary, this.query, highlightMatch);
-        body = `${badge} ${th.fg("muted", msg)}`;
+        body = `${badge} ${selected ? styleBold(th, th.fg("text", msg)) : th.fg("muted", msg)}`;
       } else {
         const msg = highlightTerms(`${e.roleLabel}: ${e.summary}`, this.query, highlightMatch);
         body = `  ${th.fg("dim", msg)}`;
       }
 
       const row = `${pointer}${rail} ${branchGuide}${timeTag}${forkTag}${labelTag}${body}`;
-      const fitted = pad(row);
-      lines.push(selected ? th.bg("selectedBg", fitted) : fitted);
+      const fitted = `${fitWidth(row, innerW)} `;
+      lines.push(selected ? applyContinuousBg(fitted, selectedBgOpen) : fitted);
     }
     return lines;
   }
@@ -246,6 +274,7 @@ class SessionTreeComponent implements Component {
     const th = this.theme;
     const trimmed = raw.trimStart();
     if (isError) return th.fg("error", raw);
+    if (trimmed.startsWith("$ ")) return styleBold(th, th.fg("accent", raw));
     if (trimmed.startsWith("#")) return styleBold(th, th.fg("accent", raw));
     if (trimmed.startsWith("```")) return th.fg("dim", raw);
     if (trimmed.startsWith("[tool:") && trimmed.endsWith("]")) {
@@ -343,6 +372,16 @@ class SessionTreeComponent implements Component {
         ),
       );
     }
+    if (e.toolCallDetails && e.toolCallDetails.length > 0 && !e.isToolOnly) {
+      for (const tc of e.toolCallDetails.slice(0, 4)) {
+        const text = tc.label ?? tc.detail;
+        const detail = text ? ` ${text}` : "";
+        header.push(pad(`    ${th.fg("dim", "·")} ${th.fg("accent", tc.name)}${th.fg("muted", detail)}`));
+      }
+      if (e.toolCallDetails.length > 4) {
+        header.push(pad(`    ${th.fg("dim", `+${e.toolCallDetails.length - 4} more`)}`));
+      }
+    }
     header.push(pad(th.fg("borderMuted", `  ${"─".repeat(Math.max(8, rightWidth - 4))}`)));
 
     return { header, body };
@@ -367,7 +406,7 @@ class SessionTreeComponent implements Component {
     this.list.clamp(this.filtered.length, geom.bodyHeight);
 
     const pills: HeaderPillSpec[] = [
-      { id: "default", label: "[Default]", active: this.filter === "default" },
+      { id: "default", label: "[Turns]", active: this.filter === "default" },
       { id: "no-tools", label: "[NoTools]", active: this.filter === "no-tools" },
       { id: "user-only", label: "[User]", active: this.filter === "user-only" },
       { id: "labeled", label: "[Labeled]", active: this.filter === "labeled" },
@@ -410,8 +449,8 @@ class SessionTreeComponent implements Component {
           query: this.query,
           placeholder: "search tree nodes, messages, or labels...",
           rightLabel: this.statusNotice
-            ? `${this.statusNotice} · (${this.filtered.length}/${this.allNodes.length})`
-            : `(${this.filtered.length}/${this.allNodes.length})`,
+            ? `${this.statusNotice} · (${this.filtered.length}/${this.allNodes.length}) `
+            : `(${this.filtered.length}/${this.allNodes.length}) `,
         };
 
     const frame = renderSplitOverlayFrame({
