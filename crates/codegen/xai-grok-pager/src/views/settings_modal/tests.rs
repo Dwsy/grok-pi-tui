@@ -7785,3 +7785,15 @@ fn locked_coding_data_sharing_expanded_description_replaces_with_reason() {
         "unlocked expansion must not mention the team-admin lock: {text:?}"
     );
 }
+
+#[test]
+fn permission_mode_hidden_when_external_agent_active() {
+    let reg = SettingsRegistry::defaults();
+    let meta = reg
+        .all()
+        .iter()
+        .find(|m| m.key == "permission_mode")
+        .expect("permission_mode must exist in registry");
+    assert!(setting_row_visible(meta, false, false, false, false));
+    assert!(!setting_row_visible(meta, false, false, false, true));
+}

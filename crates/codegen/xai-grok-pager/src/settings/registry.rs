@@ -792,7 +792,9 @@ pub fn current_value_for(
         )),
         // permission_mode: the live snapshot wins over the on-disk value
         // When yolo is on the value is "always-approve"; otherwise honor ui ("auto", "default", or "ask")
-        "permission_mode" => Some(SettingValue::Enum(if pager.yolo_mode {
+        "permission_mode" => Some(SettingValue::Enum(if crate::app::external_agent_active() {
+            "default"
+        } else if pager.yolo_mode {
             "always-approve"
         } else if matches!(ui.permission_mode.as_deref(), Some("auto")) {
             "auto"

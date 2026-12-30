@@ -2311,3 +2311,39 @@ fn show_export_copy_tip_shows_and_counts_when_flag_on() {
     assert!(app.agents[&id].ephemeral_tip.is_active());
     assert_eq!(app.tip_seen_counts.get(EXPORT_COPY_TIP_SEEN_KEY), Some(&1));
 }
+
+#[test]
+fn external_agent_locks_permission_mode_and_yolo_to_default() {
+    use crate::app::actions::PermissionModeKind;
+    let mut app = test_app_with_agent();
+    app.external_agent = true;
+    app.default_yolo = true;
+    app.current_ui.permission_mode = Some("always-approve".to_string());
+    app.agents.get_mut(&AgentId(0)).unwrap().session.yolo_mode = true;
+    app.agents.get_mut(&AgentId(0)).unwrap().session.auto_mode = true;
+
+    let effects = dispatch(
+        Action::SetPermissionMode(PermissionModeKind::AlwaysApprove),
+        &mut app,
+    );
+    assert!(effects.is_empty());
+    assert!(!app.default_yolo);
+    assert!(!app.agents[&AgentId(0)].session.is_yolo());
+    assert!(!app.agents[&AgentId(0)].session.is_auto());
+    assert_eq!(app.current_ui.permission_mode.as_deref(), Some("default"));
+    assert!(app.agents[&AgentId(0)].toast.is_none());
+
+    let effects = dispatch(Action::SetYoloMode(true), &mut app);
+    assert!(effects.is_empty());
+    assert!(!app.default_yolo);
+    assert!(!app.agents[&AgentId(0)].session.is_yolo());
+    assert_eq!(app.current_ui.permission_mode.as_deref(), Some("default"));
+    assert!(app.agents[&AgentId(0)].toast.is_none());
+
+    let effects = dispatch(
+        Action::SetPermissionMode(PermissionModeKind::Ask),
+        &mut app,
+    );
+    assert!(effects.is_empty());
+    assert_eq!(app.current_ui.permission_mode.as_deref(), Some("default"));
+}

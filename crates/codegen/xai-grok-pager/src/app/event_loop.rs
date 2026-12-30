@@ -1313,19 +1313,28 @@ pub(crate) async fn run(
     let remote_permission_mode = remote_settings
         .as_ref()
         .and_then(|s| s.permission_mode.as_deref());
-    let launch_yolo = xai_grok_shell::util::config::effective_yolo_for_launch(
-        args.yolo,
-        args.permission_mode_flag.as_deref(),
-        remote_permission_mode,
-    );
+    let launch_yolo = if external_agent {
+        xai_grok_shell::util::config::EffectiveYolo {
+            yolo: false,
+            blocked_warning: None,
+            policy_block: None,
+        }
+    } else {
+        xai_grok_shell::util::config::effective_yolo_for_launch(
+            args.yolo,
+            args.permission_mode_flag.as_deref(),
+            remote_permission_mode,
+        )
+    };
     app.default_yolo = launch_yolo.yolo;
     // Hoisted so it can be re-applied after `load_initial_ui_config()` replaces `current_ui` below
-    let launch_auto = xai_grok_shell::util::config::effective_auto_for_launch(
-        args.yolo,
-        args.permission_mode_flag.as_deref(),
-        remote_permission_mode,
-        xai_grok_shell::util::config::default_interactive_permission_mode(),
-    );
+    let launch_auto = !external_agent
+        && xai_grok_shell::util::config::effective_auto_for_launch(
+            args.yolo,
+            args.permission_mode_flag.as_deref(),
+            remote_permission_mode,
+            xai_grok_shell::util::config::default_interactive_permission_mode(),
+        );
     if launch_auto {
         app.current_ui.permission_mode = Some("auto".into());
     }
@@ -1344,7 +1353,7 @@ pub(crate) async fn run(
         .as_ref()
         .and_then(xai_grok_shell::util::config::permission_mode_from_ui_if_set)
         .is_some();
-    app.permission_mode_from_soft_default = !cli_owns_mode && !toml_owns_mode;
+    app.permission_mode_from_soft_default = !external_agent && !cli_owns_mode && !toml_owns_mode;
     // Cached pin snapshot gating dispatch's runtime always-approve toggles
     // A mid-session pin change is missed here, but only cosmetically: the agent's permission manager re-clamps yolo authoritatively at decision time
     app.yolo_policy_block = launch_yolo.policy_block;
@@ -1889,7 +1898,9 @@ pub(crate) async fn run(
     // Disk load replaces `current_ui`
     // Disk Auto then cannot win over `--permission-mode ask`
     // A policy-clamped remote AlwaysApprove cannot leave the UI claiming AlwaysApprove while enforcement is Ask
-    let display_mode: &'static str = if launch_auto {
+    let display_mode: &'static str = if external_agent {
+        "default"
+    } else if launch_auto {
         "auto"
     } else if launch_yolo.yolo {
         "always-approve"

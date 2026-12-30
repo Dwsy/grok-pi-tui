@@ -249,6 +249,18 @@ pub(super) fn sync_active_auto_flag(app: &mut AppView) {
 /// State-only `permission_mode` (YOLO) mutation; also called from rollback.
 /// Flips to ON are refused while the pin is set.
 pub(super) fn set_yolo_mode_inner(app: &mut AppView, new: bool) {
+    if app.external_agent {
+        app.default_yolo = false;
+        app.permission_mode_from_soft_default = false;
+        app.current_ui.permission_mode = Some("default".to_string());
+        if let Some(id) = permission_mode_agent_id(app)
+            && let Some(agent) = app.agents.get_mut(&id)
+        {
+            agent.session.yolo_mode = false;
+            agent.session.auto_mode = false;
+        }
+        return;
+    }
     if yolo_enable_blocked(app, new).is_some() {
         tracing::warn!("always-approve enable blocked by managed policy");
         return;
@@ -339,6 +351,11 @@ fn capture_prev_permission_canonical(app: &AppView, prev_yolo: bool) -> &'static
 /// SHELL-owned, emits `Effect::PersistPermissionMode` with rollback.
 /// The drain runs unconditionally when YOLO turns ON (even duplicate dispatches) because a permission could arrive between dispatches.
 pub(super) fn set_yolo_mode(app: &mut AppView, new: bool) -> Vec<Effect> {
+    if app.external_agent {
+        set_yolo_mode_inner(app, false);
+        refresh_open_settings_modals(app);
+        return vec![];
+    }
     // Managed policy pins always-approve off: no state change, no persist
     if let Some(blocked) = refuse_if_yolo_locked(app, new) {
         return blocked;
@@ -393,6 +410,11 @@ pub(super) fn set_permission_mode(
     app: &mut AppView,
     kind: crate::app::actions::PermissionModeKind,
 ) -> Vec<Effect> {
+    if app.external_agent {
+        set_yolo_mode_inner(app, false);
+        refresh_open_settings_modals(app);
+        return vec![];
+    }
     // Feature gate: a commit to Auto is inert when the auto permission-mode feature is disabled
     // Reading `app.auto_mode_gate` here (the same source the Shift+Tab cycle uses) keeps the settings modal and the cycle in lockstep
     // Both degrade Auto to Ask when the gate is off

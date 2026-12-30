@@ -1057,6 +1057,9 @@ pub(super) fn setting_row_visible(
     if meta.external_only && !external_agent {
         return false;
     }
+    if external_agent && meta.key == "permission_mode" {
+        return false;
+    }
     true
 }
 
