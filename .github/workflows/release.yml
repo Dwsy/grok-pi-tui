@@ -34,6 +34,11 @@ jobs:
     outputs:
       matrix: ${{ steps.resolve.outputs.matrix }}
       assets: ${{ steps.resolve.outputs.assets }}
+      macos_asset: ${{ steps.resolve.outputs.macos_asset }}
+      macos_bin: ${{ steps.resolve.outputs.macos_bin }}
+      macos_target: ${{ steps.resolve.outputs.macos_target }}
+      macos_fallback_artifact: ${{ steps.resolve.outputs.macos_fallback_artifact }}
+      macos_fallback_asset: ${{ steps.resolve.outputs.macos_fallback_asset }}
     steps:
       - name: Check out source
         uses: actions/checkout@v7
@@ -73,10 +78,35 @@ jobs:
               by_key = {t["key"]: t for t in all_targets}
               selected = [by_key[k] for k in wanted]
 
-          print("matrix=" + json.dumps({"include": selected}, separators=(",", ":")))
+          # Reusable-workflow inputs are strings, so normalize the two
+          # non-string matrix fields before handing them to the matrix job.
+          matrix_entries = [
+              {
+                  "key": t["key"],
+                  "name": t["name"],
+                  "runner": t["runner"],
+                  "timeout": str(t["timeout"]),
+                  "target": t["target"],
+                  "asset": t["asset"],
+                  "bin": t["bin"],
+                  "cross": "true" if t.get("cross") else "false",
+              }
+              for t in selected
+          ]
+          print("matrix=" + json.dumps({"include": matrix_entries}, separators=(",", ":")))
           # The release notes must advertise exactly what this run publishes:
           # a single-platform beta ships one archive, not six.
           print("assets=" + ",".join(t["asset"] for t in selected))
+          # The macOS ARM64 target is the only one with a cross-compile
+          # fallback leg; publish its build parameters for that job.
+          macos = next((t for t in selected if t["key"] == "macos-arm64"), None)
+          if macos is not None:
+              print("macos_asset=" + macos["asset"])
+              print("macos_bin=" + macos["bin"])
+              print("macos_target=" + macos["target"])
+              fallback_asset = macos["asset"].replace(".tar.gz", "-apple-cross.tar.gz")
+              print("macos_fallback_asset=" + fallback_asset)
+              print("macos_fallback_artifact=" + fallback_asset)
           print("Selected " + str(len(selected)) + " target(s): " +
                 ", ".join(t["key"] for t in selected), file=sys.stderr)
           PY
@@ -116,209 +146,67 @@ jobs:
   build:
     name: ${{ matrix.name }}
     needs: [validate-changelog, prepare-matrix]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       # Resolved from scripts/release-targets.json by `prepare-matrix`.
       # Beta tag pushes build macOS ARM64 only, never Intel, Linux or Windows.
       matrix: ${{ fromJSON(needs.prepare-matrix.outputs.matrix) }}
+    uses: ./.github/workflows/build-target.yml
+    with:
+      release_tag: ${{ inputs.tag || github.ref_name }}
+      target: ${{ matrix.target }}
+      asset: ${{ matrix.asset }}
+      bin: ${{ matrix.bin }}
+      target_name: ${{ matrix.name }}
+      runner: ${{ matrix.runner }}
+      timeout: ${{ matrix.timeout }}
+      cross: ${{ matrix.cross == 'true' }}
 
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ env.GROK_PI_RELEASE_TAG }}
-
-      - name: Read repository Rust version
-        id: rust
-        shell: bash
-        run: |
-          set -euo pipefail
-          channel=$(sed -n 's/^channel = "\([^"]*\)".*/\1/p' rust-toolchain.toml)
-          test -n "$channel"
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-
-      - name: Install repository Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ steps.rust.outputs.channel }}
-          targets: ${{ matrix.target }}
-
-      - name: Verify active Rust target
-        shell: bash
-        run: |
-          set -euo pipefail
-          rustc --version
-          rustup target list --installed | grep -Fx -- '${{ matrix.target }}'
-
-      # Tag caches are isolated from other tags. Restore only from the trusted
-      # main-branch cache created by macos-release-cache-warm.yml. Do not save
-      # caches from release tags (previously 1.4–2.1 GB per target per tag).
-      - name: Restore macOS release dependencies
-        if: runner.os == 'macOS'
-        uses: Swatinem/rust-cache@v2
-        env:
-          # Exactly the same release flags are used by the main-branch warmer.
-          CARGO_PROFILE_RELEASE_DIST_CODEGEN_UNITS: "16"
-          CARGO_PROFILE_RELEASE_DIST_LTO: "off"
-          CARGO_PROFILE_RELEASE_DIST_DEBUG: "0"
-          CARGO_PROFILE_RELEASE_DIST_STRIP: "none"
-          CARGO_INCREMENTAL: "0"
-        with:
-          shared-key: grok-pi-release-dist-${{ matrix.target }}
-          cache-workspace-crates: "true"
-          cache-bin: "false"
-          save-if: "false"
-
-      - name: Install protoc on Linux
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes protobuf-compiler
-          echo "PROTOC=$(command -v protoc)" >> "$GITHUB_ENV"
-
-      - name: Install Linux aarch64 cross toolchain
-        if: runner.os == 'Linux' && matrix.cross
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
-          # Tell cargo/cc which linker to use for the aarch64 target.
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
-          echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
-          echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++" >> "$GITHUB_ENV"
-
-      - name: Install protoc on macOS
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          brew install protobuf
-          echo "PROTOC=$(command -v protoc)" >> "$GITHUB_ENV"
-
-      - name: Install protoc on Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          choco install protoc --yes --no-progress
-          $protoc = (Get-Command protoc).Source
-          "PROTOC=$protoc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Resolve release version
-        id: version
-        shell: bash
-        run: |
-          ref="${GROK_PI_RELEASE_TAG}"
-          ver="${ref#v}"
-          echo "version=${ver}" >> "$GITHUB_OUTPUT"
-          echo "Resolved GROK_PI_VERSION=${ver}"
-
-      - name: Build release binary
-        shell: bash
-        env:
-          # Keep the grok-pi product version independent from Grok's
-          # release-only GROK_VERSION stamp.
-          GROK_PI_VERSION: ${{ steps.version.outputs.version }}
-          # Optimize build throughput across all six targets. The old
-          # CGU=1/Thin LTO/DWARF profile cost 26-59 minutes per cold build
-          # in beta.2; macOS has already used these faster settings.
-          # Keep production hardening (panic=abort, linker flags, sandbox).
-          CARGO_PROFILE_RELEASE_DIST_CODEGEN_UNITS: "16"
-          CARGO_PROFILE_RELEASE_DIST_LTO: "off"
-          CARGO_PROFILE_RELEASE_DIST_DEBUG: "0"
-          # Strip Linux distribution symbols (Linux archives were >100 MB).
-          # Other targets keep their existing symbol-stripping behavior.
-          CARGO_PROFILE_RELEASE_DIST_STRIP: ${{ runner.os == 'Linux' && 'symbols' || 'none' }}
-          CARGO_INCREMENTAL: "0"
-        run: |
-          set -uo pipefail
-          echo "Release tag: ${GROK_PI_RELEASE_TAG}; pinned source commit: $(git rev-parse HEAD)"
-          echo "Release target: ${{ matrix.target }}"
-          echo "Cargo profile: codegen-units=${CARGO_PROFILE_RELEASE_DIST_CODEGEN_UNITS}, lto=${CARGO_PROFILE_RELEASE_DIST_LTO}, debug=${CARGO_PROFILE_RELEASE_DIST_DEBUG}, strip=${CARGO_PROFILE_RELEASE_DIST_STRIP}"
-          echo "Disk space before build:"
-          df -h . || true
-          started=$SECONDS
-          cargo build \
-            --locked \
-            --timings \
-            --profile release-dist \
-            -p xai-grok-pager-bin \
-            --bin grok-pi \
-            --no-default-features \
-            --features release-dist,sandbox-enforce \
-            --target "${{ matrix.target }}"
-          build_status=$?
-          duration=$((SECONDS - started))
-          echo "Cargo exit status: ${build_status}; build duration: ${duration}s"
-          echo "Disk space after build:"
-          df -h . || true
-          du -sh target 2>/dev/null || true
-          du -sh "target/${{ matrix.target }}/release-dist" 2>/dev/null || true
-          {
-            echo "### ${{ matrix.name }} — release build"
-            echo ""
-            echo "- Cargo exit status: ${build_status}"
-            echo "- Build duration: ${duration}s"
-            echo "- CGU: ${CARGO_PROFILE_RELEASE_DIST_CODEGEN_UNITS}, LTO: ${CARGO_PROFILE_RELEASE_DIST_LTO}, debug: ${CARGO_PROFILE_RELEASE_DIST_DEBUG}, strip: ${CARGO_PROFILE_RELEASE_DIST_STRIP}"
-            echo ""
-            echo 'Run the cargo-timings artifact for the per-crate compile critical path.'
-          } >> "${GITHUB_STEP_SUMMARY}"
-          exit "${build_status}"
-
-      - name: Upload compiler timing report
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: build-timings-${{ matrix.target }}
-          path: target/cargo-timings/*.html
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Package Unix binary
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          src="target/${{ matrix.target }}/release-dist/${{ matrix.bin }}"
-          test -f "$src"
-          # Stage a clean name so tarball root contains only `grok-pi`.
-          # `grok-pi-shell-host` is published independently on `omp-shell-host-latest`
-          # and downloaded on demand when the user enables OMP Shell in F2 settings.
-          stage="$(mktemp -d)"
-          cp "$src" "$stage/grok-pi"
-          chmod 755 "$stage/grok-pi"
-          tar -C "$stage" -czf "dist/${{ matrix.asset }}" grok-pi
-          ls -lh "dist/${{ matrix.asset }}"
-
-      - name: Package Windows binary
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $src = "target/${{ matrix.target }}/release-dist/${{ matrix.bin }}"
-          if (-not (Test-Path -LiteralPath $src)) {
-            throw "missing binary: $src"
-          }
-          # Stage as grok-pi.exe at archive root.
-          $stage = Join-Path $env:RUNNER_TEMP "grok-pi-stage"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item -LiteralPath $src -Destination (Join-Path $stage "grok-pi.exe") -Force
-          Compress-Archive -Path (Join-Path $stage "grok-pi.exe") -DestinationPath "dist/${{ matrix.asset }}" -Force
-          Get-Item "dist/${{ matrix.asset }}" | Format-List Name, Length
-
-      - name: Upload release asset
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
-          if-no-files-found: error
+  # The macOS ARM64 leg runs on a hosted macOS runner, whose queue is
+  # capacity-limited: GitHub cancels a queued macOS job after 15 minutes
+  # without ever starting a step. When that happens (or the build fails),
+  # rebuild the same target from a Linux runner via apple-cross-action.
+  # This job only decides whether the fallback leg is needed: if the primary
+  # leg already published its artifact, another target failed and the release
+  # must not ship a partial asset set.
+  # The macOS ARM64 leg runs on a hosted macOS runner, whose queue is
+  # capacity-limited: GitHub cancels a queued macOS job after 15 minutes
+  # without ever starting a step. When that happens (or the build fails),
+  # rebuild the same target from a Linux runner via apple-cross-action.
+  #
+  # The decision travels through this job's own `if` instead of a job output:
+  # a job whose `if` contains `always()` and that depends on a failed job does
+  # not expose its outputs to downstream jobs, so an output-based hand-off
+  # silently skips the fallback leg.
+  build-macos-arm64-fallback:
+    name: macOS ARM64 (Linux cross-compile fallback)
+    needs: [build, prepare-matrix]
+    if: >-
+      always() &&
+      needs.build.result != 'success' &&
+      needs.prepare-matrix.outputs.macos_asset != ''
+    uses: ./.github/workflows/build-target.yml
+    with:
+      release_tag: ${{ inputs.tag || github.ref_name }}
+      target: ${{ needs.prepare-matrix.outputs.macos_target }}
+      asset: ${{ needs.prepare-matrix.outputs.macos_fallback_asset }}
+      bin: ${{ needs.prepare-matrix.outputs.macos_bin }}
+      target_name: macOS ARM64 (Linux cross-compile)
+      runner: ubuntu-24.04
+      timeout: 90
+      apple_cross: true
+      artifact_name: ${{ needs.prepare-matrix.outputs.macos_fallback_artifact }}
 
   release:
     name: Publish GitHub release
-    needs: [build, prepare-matrix]
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: [build, prepare-matrix, build-macos-arm64-fallback]
+    # Publish when the build matrix succeeded, or when it failed and the
+    # macOS ARM64 fallback leg rebuilt the missing archive. The completeness
+    # gate below still rejects any partially built asset set.
+    if: >-
+      always() &&
+      (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') &&
+      (needs.build.result == 'success' || needs.build-macos-arm64-fallback.result == 'success')
     runs-on: ubuntu-24.04
 
     steps:
@@ -334,6 +222,53 @@ jobs:
           # Keep build-timings-* diagnostics out of the user-facing release.
           pattern: grok-pi-*
           merge-multiple: true
+
+      - name: Normalize the cross-compile fallback asset name
+        shell: bash
+        env:
+          MACOS_ASSET: ${{ needs.prepare-matrix.outputs.macos_asset }}
+          MACOS_FALLBACK_ASSET: ${{ needs.prepare-matrix.outputs.macos_fallback_asset }}
+        run: |
+          set -euo pipefail
+          # The native macOS build and the Linux cross-compile build produce the
+          # same archive under different names. Prefer the native one; fall
+          # back to the cross-compiled archive when the native leg never ran.
+          if [[ -n "${MACOS_ASSET}" && -n "${MACOS_FALLBACK_ASSET}" ]]; then
+            if [[ ! -f "release-assets/${MACOS_ASSET}" && -f "release-assets/${MACOS_FALLBACK_ASSET}" ]]; then
+              mv "release-assets/${MACOS_FALLBACK_ASSET}" "release-assets/${MACOS_ASSET}"
+              echo "Using the Linux cross-compiled ${MACOS_ASSET}"
+            fi
+            rm -f "release-assets/${MACOS_FALLBACK_ASSET}"
+          fi
+
+      - name: Verify every expected asset is present
+        shell: bash
+        env:
+          RELEASE_ASSETS: ${{ needs.prepare-matrix.outputs.assets }}
+        run: |
+          set -euo pipefail
+          missing=()
+          IFS=',' read -ra assets <<< "${RELEASE_ASSETS}"
+          for asset in "${assets[@]}"; do
+            [[ -n "$asset" ]] || continue
+            [[ -f "release-assets/${asset}" ]] || missing+=("$asset")
+          done
+          if (( ${#missing[@]} > 0 )); then
+            echo "Missing release assets: ${missing[*]}" >&2
+            echo "Refusing to publish a partial release." >&2
+            ls -la release-assets/ >&2
+            exit 1
+          fi
+          if [[ -z "${RELEASE_ASSETS}" ]]; then
+            echo "No expected asset list resolved; require at least one archive."
+            shopt -s nullglob
+            archives=(release-assets/grok-pi-*.tar.gz release-assets/grok-pi-*.zip)
+            if (( ${#archives[@]} == 0 )); then
+              echo "No release archives were built." >&2
+              exit 1
+            fi
+          fi
+          echo "All expected assets present: ${RELEASE_ASSETS}"
 
       - name: Add installer scripts
         shell: bash

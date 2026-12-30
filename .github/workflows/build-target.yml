@@ -1,0 +1,274 @@
+name: Build release target
+
+# Reusable single-target build for the release pipeline.
+#
+# `release.yml` calls this workflow once per target from the build matrix and
+# once more for the macOS ARM64 fallback leg. Keeping the steps here means the
+# primary macOS runner path and the Linux cross-compile fallback always build
+# with exactly the same cargo flags.
+
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: "Release tag to build (vX.Y.Z or vX.Y.Z-beta.N)"
+        required: true
+        type: string
+      target:
+        description: "Rust target triple"
+        required: true
+        type: string
+      asset:
+        description: "Release archive filename"
+        required: true
+        type: string
+      bin:
+        description: "Built binary name"
+        required: true
+        type: string
+      target_name:
+        description: "Human readable target name"
+        required: true
+        type: string
+      runner:
+        description: "Runner label"
+        required: true
+        type: string
+      timeout:
+        description: "Job timeout in minutes"
+        required: true
+        type: string
+      cross:
+        description: "Install a cross toolchain for this target"
+        required: false
+        default: false
+        type: boolean
+      apple_cross:
+        description: "Cross-compile the Apple target from Linux via apple-cross-action"
+        required: false
+        default: false
+        type: boolean
+      artifact_name:
+        description: "Artifact name to publish (defaults to the asset filename)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ inputs.target_name }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ fromJSON(inputs.timeout) }}
+    env:
+      GROK_PI_RELEASE_TAG: ${{ inputs.release_tag }}
+      # Optimize build throughput across all targets. The old
+      # CGU=1/Thin LTO/DWARF profile cost 26-59 minutes per cold build in beta.2.
+      # Keep production hardening (panic=abort, linker flags, sandbox).
+      CARGO_PROFILE_RELEASE_DIST_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_DIST_LTO: "off"
+      CARGO_PROFILE_RELEASE_DIST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_tag }}
+
+      - name: Read repository Rust version
+        id: rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel = "\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install repository Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.channel }}
+          targets: ${{ inputs.target }}
+
+      - name: Verify active Rust target
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version
+          rustup target list --installed | grep -Fx -- '${{ inputs.target }}'
+
+      # Tag caches are isolated from other tags. Restore only from the trusted
+      # main-branch cache created by macos-release-cache-warm.yml. Do not save
+      # caches from release tags (previously 1.4–2.1 GB per target per tag).
+      - name: Restore macOS release dependencies
+        if: runner.os == 'macOS'
+        uses: Swatinem/rust-cache@v2
+        env:
+          # Exactly the same release flags are used by the main-branch warmer.
+          CARGO_PROFILE_RELEASE_DIST_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_DIST_LTO: "off"
+          CARGO_PROFILE_RELEASE_DIST_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_DIST_STRIP: "none"
+          CARGO_INCREMENTAL: "0"
+        with:
+          shared-key: grok-pi-release-dist-${{ inputs.target }}
+          cache-workspace-crates: "true"
+          cache-bin: "false"
+          save-if: "false"
+
+      - name: Install protoc on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes protobuf-compiler
+          echo "PROTOC=$(command -v protoc)" >> "$GITHUB_ENV"
+
+      - name: Install Linux aarch64 cross toolchain
+        if: runner.os == 'Linux' && inputs.cross
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+          # Tell cargo/cc which linker to use for the aarch64 target.
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++" >> "$GITHUB_ENV"
+
+      # Cross-compile the Apple target from a Linux runner. The Apple SDK is
+      # staged from Apple's own Command Line Tools catalog; `sdk-major-version`
+      # and `deployment-target` are pinned so the produced Mach-O keeps the
+      # same minos/SDK baseline as the native macOS runner build.
+      - name: Stage Apple SDK + cross toolchain
+        if: inputs.apple_cross
+        uses: ShintoKosei/apple-cross-action/actions/setup@v2
+        with:
+          accept-apple-sdk-license: "true"
+          sdk-mode: "full"
+          sdk-major-version: "15"
+          deployment-target: "11.0"
+
+      - name: Install protoc on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install protobuf
+          echo "PROTOC=$(command -v protoc)" >> "$GITHUB_ENV"
+
+      - name: Install protoc on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install protoc --yes --no-progress
+          $protoc = (Get-Command protoc).Source
+          "PROTOC=$protoc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Resolve release version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref="${GROK_PI_RELEASE_TAG}"
+          ver="${ref#v}"
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "Resolved GROK_PI_VERSION=${ver}"
+
+      - name: Build release binary
+        shell: bash
+        env:
+          # Keep the grok-pi product version independent from Grok's
+          # release-only GROK_VERSION stamp.
+          GROK_PI_VERSION: ${{ steps.version.outputs.version }}
+          # Strip symbols only for Linux targets (Linux archives were >100 MB).
+          # Keyed on the target, not the runner OS: the macOS ARM64 fallback
+          # leg builds from a Linux runner and must keep the same unstripped
+          # binary the native macOS runner produces.
+          CARGO_PROFILE_RELEASE_DIST_STRIP: ${{ (startsWith(inputs.target, 'x86_64-unknown-linux') || startsWith(inputs.target, 'aarch64-unknown-linux')) && 'symbols' || 'none' }}
+        run: |
+          set -uo pipefail
+          echo "Release tag: ${{ inputs.release_tag }}; pinned source commit: $(git rev-parse HEAD)"
+          echo "Release target: ${{ inputs.target }}"
+          echo "Cargo profile: codegen-units=${CARGO_PROFILE_RELEASE_DIST_CODEGEN_UNITS}, lto=${CARGO_PROFILE_RELEASE_DIST_LTO}, debug=${CARGO_PROFILE_RELEASE_DIST_DEBUG}, strip=${CARGO_PROFILE_RELEASE_DIST_STRIP}"
+          echo "Disk space before build:"
+          df -h . || true
+          started=$SECONDS
+          cargo build \
+            --locked \
+            --timings \
+            --profile release-dist \
+            -p xai-grok-pager-bin \
+            --bin ${{ inputs.bin }} \
+            --no-default-features \
+            --features release-dist,sandbox-enforce \
+            --target "${{ inputs.target }}"
+          build_status=$?
+          duration=$((SECONDS - started))
+          echo "Cargo exit status: ${build_status}; build duration: ${duration}s"
+          echo "Disk space after build:"
+          df -h . || true
+          du -sh target 2>/dev/null || true
+          du -sh "target/${{ inputs.target }}/release-dist" 2>/dev/null || true
+          {
+            echo "### ${{ inputs.target_name }} — release build"
+            echo ""
+            echo "- Cargo exit status: ${build_status}"
+            echo "- Build duration: ${duration}s"
+            echo "- CGU: ${CARGO_PROFILE_RELEASE_DIST_CODEGEN_UNITS}, LTO: ${CARGO_PROFILE_RELEASE_DIST_LTO}, debug: ${CARGO_PROFILE_RELEASE_DIST_DEBUG}, strip: ${CARGO_PROFILE_RELEASE_DIST_STRIP}"
+            echo ""
+            echo 'Run the cargo-timings artifact for the per-crate compile critical path.'
+          } >> "${GITHUB_STEP_SUMMARY}"
+          exit "${build_status}"
+
+      - name: Upload compiler timing report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-timings-${{ inputs.target }}
+          path: target/cargo-timings/*.html
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Package Unix binary
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          src="target/${{ inputs.target }}/release-dist/${{ inputs.bin }}"
+          test -f "$src"
+          # Stage a clean name so tarball root contains only `grok-pi`.
+          # `grok-pi-shell-host` is published independently on `omp-shell-host-latest`
+          # and downloaded on demand when the user enables OMP Shell in F2 settings.
+          stage="$(mktemp -d)"
+          cp "$src" "$stage/${{ inputs.bin }}"
+          chmod 755 "$stage/${{ inputs.bin }}"
+          tar -C "$stage" -czf "dist/${{ inputs.asset }}" ${{ inputs.bin }}
+          ls -lh "dist/${{ inputs.asset }}"
+
+      - name: Package Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $src = "target/${{ inputs.target }}/release-dist/${{ inputs.bin }}"
+          if (-not (Test-Path -LiteralPath $src)) {
+            throw "missing binary: $src"
+          }
+          # Stage as grok-pi.exe at archive root.
+          $stage = Join-Path $env:RUNNER_TEMP "grok-pi-stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -LiteralPath $src -Destination (Join-Path $stage "${{ inputs.bin }}.exe") -Force
+          Compress-Archive -Path (Join-Path $stage "${{ inputs.bin }}.exe") -DestinationPath "dist/${{ inputs.asset }}" -Force
+          Get-Item "dist/${{ inputs.asset }}" | Format-List Name, Length
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact_name != '' && inputs.artifact_name || inputs.asset }}
+          path: dist/${{ inputs.asset }}
+          if-no-files-found: error
