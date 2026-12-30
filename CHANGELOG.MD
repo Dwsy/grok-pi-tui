@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.18-beta.2] - 2026-12-30
+
+### Added
+
+- **Session tree opens on a turn-centric view** — the default filter (renamed `[Turns]`) hides raw tool results and linear tool-only assistant stubs while keeping conversation turns, labeled nodes, leaves and forks; `[All]` still shows every entry. Assistant entries carry structured `toolCallDetails` (command, path, pattern, todo/progress text) so both list summaries and the detail pane show what each tool call actually did, tool results count output lines (`12L`), and `custom_message` records render as system entries.
+
+### Changed
+
+- **Session tree rows are visually stable** — the selection marker is a fixed two-column accent bar so text never shifts, the selected row keeps its background color across inner SGR resets, badges are trimmed, non-active path text dims, and the filter pill reads `[Turns]`.
+
+### Fixed
+
+- **Pi-lane sessions can no longer enable YOLO or Auto** — with an external agent active, launch ignores `--yolo`, `--permission-mode` and persisted always-approve/auto values, runtime permission switches are no-ops that reset to `default` without persisting, the settings registry reports `default`, and the `permission_mode` row is hidden in both the settings modal and Pi settings.
+
+### Verification
+
+- `python3 scripts/check_agent_invariants.py` → **8/8 pass**.
+- `bun test --timeout 15000 extensions/pi-grok-tui-kit/ extensions/pi-grok-tree/` → **25 pass, 0 fail** across 3 files (333 `expect()` calls).
+- `rustfmt --edition 2024 --emit stdout` on all 7 changed Rust files and `git diff --check` are clean.
+- No local Cargo command was run — per `AGENTS.md`, Rust verification is delegated to this tag's `release.yml` macOS ARM64 build.
+
 ## [0.1.18-beta.1] - 2026-12-21
 
 ### Added
